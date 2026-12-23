@@ -693,9 +693,10 @@ def bottle_dir(home: Path, bottle: str) -> Path:
 
 
 # ---------------------------------------------------------------- ボトルの後片づけ・ランナー・フォント
-def bottle_leftovers(bottle: str, home: Path, own_pids: set) -> list:
-    """ボトルの Wine プロセスと、その箱（bwrap/bottles-cli）の残りを探す。"""
-    prefix = f"WINEPREFIX={bottle_dir(home, bottle)}".encode()
+def bottle_leftovers(bottle: str, home: Path, own_pids: set, prefixes: list | None = None) -> list:
+    """ボトルの Wine プロセスと、その箱（bwrap/bottles-cli）の残りを探す。
+    prefixes を渡したとき（umu 版）は、その WINEPREFIX を持つ Wine だけを探す（Bottles の箱は見ない）。"""
+    prefs = {f"WINEPREFIX={p}".encode() for p in prefixes} if prefixes is not None else {f"WINEPREFIX={bottle_dir(home, bottle)}".encode()}
     out = []
     for e in Path("/proc").iterdir():
         if not e.name.isdigit() or int(e.name) in own_pids:
@@ -709,8 +710,8 @@ def bottle_leftovers(bottle: str, home: Path, own_pids: set) -> list:
             continue
         if state == "Z":
             continue
-        is_box = b"bottles-cli" in cmd and bottle.encode() in cmd
-        if is_box or prefix in env:
+        is_box = prefixes is None and b"bottles-cli" in cmd and bottle.encode() in cmd
+        if is_box or any(x.rstrip(b"/") in prefs for x in env if x.startswith(b"WINEPREFIX=")):  # Proton は末尾に / を付けて渡す
             out.append({"pid": int(e.name), "comm": comm, "cmd": b" ".join(cmd)[:120].decode("utf-8", "replace")})
     return out
 
@@ -948,7 +949,7 @@ def find_save_candidates(game_dir: Path, bottle_dir: Path, tokens: set) -> list:
     users = bottle_dir / "drive_c" / "users"
     roots = ("AppData/Roaming", "AppData/Local", "AppData/LocalLow", "Documents", "Saved Games", "My Documents")
     if users.is_dir():
-        for u in sorted(p for p in users.iterdir() if p.is_dir() and p.name != "Public"):
+        for u in sorted(p for p in users.iterdir() if p.is_dir() and not p.is_symlink() and p.name != "Public"):  # Proton は <ユーザー名> を steamuser への別名にする。二重に拾わない
             for r in roots:
                 rd = u / r
                 if not rd.is_dir() or os.path.islink(rd):

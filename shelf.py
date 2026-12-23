@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import shelf_core as core  # noqa: E402  パッチ・更新確認・セーブ・ボトルの後片づけ（画面を持たない部分）
+import umu_runtime as umu  # noqa: E402  umu + Proton の取得・起動（画面を持たない部分）
 
 HOME = Path.home()
 APP_DIR = Path(__file__).resolve().parent
@@ -44,7 +45,7 @@ BOUGHT_URL = "https://www.dlsite.com/maniax/mypage/userbuy"
 
 def configure() -> None:
     """設定（優先順位: 環境変数 DLSHELF_* > 設定ファイル > 既定値）を読んで、パス類の変数を決める。初回の案内のあとにも呼ぶ。"""
-    global CFG, GAMES, INBOX, DATA, BOTTLE, LIB_JSON, COVERS, BOTTLE_DIR, PATCH_BACKUPS, SAVE_BACKUPS, UPDATE_STATE, RTP_DIR
+    global CFG, GAMES, INBOX, DATA, BOTTLE, BACKEND, LIB_JSON, COVERS, BOTTLE_DIR, PATCH_BACKUPS, SAVE_BACKUPS, UPDATE_STATE, RTP_DIR
     CFG = core.load_config(HOME)
     GAMES = core.cfg_path(CFG, "games_dir", "DLSHELF_GAMES", HOME / "Games" / "Game")
     INBOX = core.cfg_path(CFG, "inbox_dir", "DLSHELF_INBOX", HOME / "Games" / "inbox")
@@ -55,6 +56,10 @@ def configure() -> None:
     LIB_JSON = DATA / "library.json"
     COVERS = DATA / "covers"
     BOTTLE_DIR = core.bottle_dir(HOME, BOTTLE)
+    # 動かす土台。設定 backend（umu / bottles）> 旧ボトルがあれば bottles（更新で勝手に環境を変えない）> umu
+    BACKEND = os.environ.get("DLSHELF_BACKEND") or CFG.get("backend") or ("bottles" if (BOTTLE_DIR / "bottle.yml").exists() else "umu")
+    if BACKEND == "umu":
+        BOTTLE_DIR = umu.prefix_dir(DATA)  # Wine の中身（drive_c・user.reg など）の場所。セーブ探し・フォント・RTP がここを見る
     PATCH_BACKUPS = core.cfg_path(CFG, "backups_dir", "DLSHELF_BACKUPS", GAMES.parent / "patch-backups")  # 上書き前の退避
     SAVE_BACKUPS = core.cfg_path(CFG, "saves_dir", "DLSHELF_SAVES", GAMES.parent / "save-backups")
     UPDATE_STATE = DATA / "update-check.json"
@@ -437,7 +442,7 @@ def scan_library() -> list[dict]:
             items.append({"key": key, "maker": maker.name, "title": work.name, "dir": work,
                           "rj": info.get("rj") or "", "mtime": mtime,
                           "exe": exe, "installer": installer, "args": info.get("args", []),
-                          "runner": info.get("runner") or "", "locale": info.get("locale") or "",
+                          "runner": info.get("runner") or "", "locale": info.get("locale") or "", "own_env": bool(info.get("own_env")), "proton": info.get("proton") or "",
                           "site": info.get("site"),
                           "latest": info.get("latest"), "seen": info.get("seen"),
                           "update": core.update_flag(info.get("latest"), info.get("seen"), mtime),
@@ -445,17 +450,29 @@ def scan_library() -> list[dict]:
     return items
 
 
-def run_in_bottle(exe: Path, args: list[str], cwd: Path | None = None, locale: str | None = None):
+def base_game_env() -> dict:
+    """ゲーム（Wine）へ渡す環境変数の土台。"""
     env = core.env_without(dict(os.environ), CFG.get("env_remove") or [])  # 設定 env_remove: ゲームへ渡さない環境変数（例: リモートデスクトップの音の設定）
     env["LANG"] = "ja_JP.UTF-8"  # 日本語の作品が前提。作品ごとの指定は起動設定のロケールで
     # 日本語入力（fcitx）は、環境に指定が無いときだけ使う
     for k, v in {"GTK_IM_MODULE": "fcitx", "QT_IM_MODULE": "fcitx", "XMODIFIERS": "@im=fcitx"}.items():
         env.setdefault(k, v)
-    # 作品ごとのロケール指定は flatpak の --env= で箱の中へ渡す（Bottles が LANG・LC_ALL などを Wine へ引き継ぐ設定）
-    cmd = ["flatpak", "run", *core.locale_env_args(locale), "--command=bottles-cli", "com.usebottles.bottles",
-           "run", "-b", BOTTLE, "-e", str(exe)]
-    if args:
-        cmd += ["--", *args]
+    return env
+
+
+def run_in_bottle(exe: Path, args: list[str], cwd: Path | None = None, locale: str | None = None, env_name: str | None = None,
+                  proton: str | None = None):
+    env = base_game_env()
+    if BACKEND == "umu":
+        env.update(core.LOCALES.get(locale or "", core.LOCALES[""])[1])  # 作品ごとのロケール（Wine へそのまま渡る）
+        env = umu.launch_env(env, DATA, [GAMES, GAMES.parent, RTP_DIR, Path(exe).parent], name=env_name, proton=proton)
+        cmd = umu.launch_cmd(DATA, str(exe), args)
+    else:
+        # 作品ごとのロケール指定は flatpak の --env= で箱の中へ渡す（Bottles が LANG・LC_ALL などを Wine へ引き継ぐ設定）
+        cmd = ["flatpak", "run", *core.locale_env_args(locale), "--command=bottles-cli", "com.usebottles.bottles",
+               "run", "-b", BOTTLE, "-e", str(exe)]
+        if args:
+            cmd += ["--", *args]
     # 失敗の理由が残るように、出力は DATA/last-launch.log に残す（直近の1回分）
     try:
         out = open(DATA / "last-launch.log", "wb")
@@ -467,6 +484,60 @@ def run_in_bottle(exe: Path, args: list[str], cwd: Path | None = None, locale: s
         out.close()
     RUNNING.append(proc)
     return proc
+
+
+def wine_prefixes() -> list:
+    """このアプリが使う Wine の WINEPREFIX の候補（umu は prefix と prefix/pfx の両方が環境変数に現れる。専用環境もすべて含む）。"""
+    if BACKEND != "umu":
+        return [BOTTLE_DIR]
+    return [x for r in umu.all_prefix_roots(DATA) for x in (r, r / "pfx")]
+
+
+def default_proton() -> str:
+    """作品ごとに指定が無いときの Proton。メニューで変えていなければ、固定した既定の版。"""
+    return core.load_settings(DATA).get("default_proton") or umu.PROTON_NAME
+
+
+def proton_for(it: dict | None) -> str:
+    return (it.get("proton") if it else None) or default_proton()
+
+
+def env_name_for(it: dict | None) -> str | None:
+    """作品が専用環境を使うなら、その環境の名前。共通の環境なら None（umu 版だけ）。
+    既定と違う Proton を選んだ作品は、共通の環境を（既定の版のまま）守るため、専用環境で動かす。"""
+    if BACKEND != "umu" or not it:
+        return None
+    return umu.env_name(it["key"]) if it.get("own_env") or proton_for(it) != default_proton() else None
+
+
+def env_kwargs(it: dict | None) -> dict:
+    """run_in_bottle に渡す、作品の環境と Proton の指定（umu 版だけ）。"""
+    return {"env_name": env_name_for(it), "proton": proton_for(it)} if BACKEND == "umu" else {}
+
+
+def work_prefix_dir(it: dict | None = None) -> Path:
+    """作品が使う Wine の中身（drive_c・user.reg など）の場所。セーブ探し・RTP の確認はここを見る。"""
+    return umu.prefix_dir(DATA, env_name_for(it)) if BACKEND == "umu" else BOTTLE_DIR
+
+
+def ensure_own_env(name: str, log, proton: str | None = None) -> tuple:
+    """専用環境が無ければ作る（Wine の初期化と日本語フォント）。作品の最初の起動の前に呼ぶ。(成否, メッセージ)"""
+    if umu.status(DATA, name)["prefix"]:
+        return True, ""
+    log("専用の環境を作っています…")
+    ok, msg = umu.init_prefix(DATA, base_game_env(), log, name=name, proton=proton)
+    if not ok:
+        return False, msg
+    font = core.bundled_font(APP_DIR)
+    if font:
+        core.install_bundled_font(umu.prefix_dir(DATA, name), font, log)
+    umu.apply_fonts(DATA, base_game_env(), log, core.BUNDLED_FONT_FAMILY if font else None, name=name, proton=proton)
+    return True, ""
+
+
+def leftovers() -> list:
+    """前回の Wine（と Bottles の箱）の残り。"""
+    return core.bottle_leftovers(BOTTLE, HOME, core.own_pid_chain(), prefixes=wine_prefixes() if BACKEND == "umu" else None)
 
 
 RUNNING: list = []  # このアプリが起動したゲーム（flatpak の箱ごとのプロセス）
@@ -500,7 +571,7 @@ def stop_games() -> int:
             continue
         try:
             env = (entry / "environ").read_bytes().split(b"\0")
-            if any(e == f"WINEPREFIX={BOTTLE_DIR}".encode() for e in env):
+            if any(e.rstrip(b"/") == f"WINEPREFIX={d}".encode() for e in env for d in wine_prefixes()):  # Proton は末尾に / を付けて渡す
                 os.kill(int(entry.name), 9)
         except (OSError, ValueError):
             continue
@@ -590,7 +661,11 @@ class Shelf(QMainWindow):
         tmenu.addAction("作品の置き場を変える…（今ある作品を移せます）", self.change_library_ui)
         tmenu.addAction("初期設定をやり直す…（作品の置き場・必要なものの確認）", self.redo_setup_ui)
         tmenu.addAction("診断情報をコピー…（困ったときに AI などへ貼る用）", self.diagnostics_ui)
-        tmenu.addAction("既定のWineの版を選ぶ…", self.default_runner_ui)
+        if BACKEND == "bottles":
+            tmenu.addAction("既定のWineの版を選ぶ…", self.default_runner_ui)
+        else:
+            tmenu.addAction("既定のWineの版（Proton）を選ぶ…", self.default_proton_ui)
+            tmenu.addAction("部品を入れる…（Visual C++・.NET・動画再生など）", self.parts_ui)
         auto = tmenu.addAction("起動時に自動で更新を確認する（次の起動から）")
         auto.setCheckable(True)
         auto.setChecked(bool(CFG.get("auto_update_check", False)))
@@ -675,6 +750,11 @@ class Shelf(QMainWindow):
 
     def launch_work(self, it: dict) -> None:
         """起動前の後片づけ → 作品のランナー（Wine の版）に合わせる → 起動 → Shelf を最小化。"""
+        if BACKEND == "umu" and not (umu.runtime_ready(DATA) and umu.status(DATA)["prefix"]):
+            setup_umu_ui()  # 部品が無ければ、落とすか聞く（初回の案内を通っていない人向け）
+            if not (umu.runtime_ready(DATA) and umu.status(DATA)["prefix"]):
+                self.say("ゲームを動かす部品がまだ無いので、起動しませんでした（『ボトル → 初期設定をやり直す』でも用意できます）")
+                return
         if not self.cleanup_ui(ask_launch=True):
             return
         self.with_runner(it.get("runner"), lambda: self.start_game(it), "起動しませんでした")
@@ -682,6 +762,9 @@ class Shelf(QMainWindow):
     def with_runner(self, want: str | None, go, what: str) -> None:
         """画面側から呼ぶ。作品の指定（無ければ既定）へボトルのランナーを揃えてから go() を動かす。
         切り替えに時間がかかるので別スレッドで行う。揃えられなければ go() は動かさない。"""
+        if BACKEND == "umu":  # umu は固定した 1 つの Wine を使うので、切り替えは要らない
+            go()
+            return
         default = self.default_runner()
 
         def work():
@@ -691,17 +774,54 @@ class Shelf(QMainWindow):
 
     def align_runner_blocking(self, want: str | None) -> bool:
         """作業用スレッドから呼ぶ版（パッチャー・RTP）。揃った（切り替え不要を含む）なら True。"""
+        if BACKEND == "umu":
+            return True
         return core.align_runner(BOTTLE, BOTTLE_DIR, HOME, want, self.default_runner(), self.bus.log.emit)
 
     def start_game(self, it: dict) -> None:
-        proc = run_in_bottle(it["exe"], it["args"], locale=it.get("locale"))
+        if BACKEND != "umu":
+            self._launch(it)
+            return
+        name, proton = env_name_for(it), proton_for(it)
+
+        def work():
+            """Proton が無ければ落とす → 専用環境が無ければ作る → 版が変わるなら環境を控える。そのあとで起動する。"""
+            try:
+                last = [0]
+
+                def prog(d, t):
+                    if d - last[0] >= 100 << 20:
+                        last[0] = d
+                        self.bus.log.emit(f"  {proton}: {d >> 20}/{t >> 20} MB")
+                umu.ensure_proton(DATA, proton, self.bus.log.emit, prog)
+                if name:
+                    ok, msg = ensure_own_env(name, self.bus.log.emit, proton)
+                    if not ok:
+                        raise RuntimeError("専用環境を作れませんでした: " + msg)
+                changed, prev = umu.proton_change(DATA, name, proton)
+                if changed:
+                    umu.backup_prefix(DATA, name, self.bus.log.emit)
+                    self.bus.log.emit(f"Proton を {prev} から {proton} に変えて動かします（控えは環境のフォルダの隣の .bak-… です。要らなければ消してください）")
+                umu.mark_proton(DATA, name, proton)
+            except Exception as e:  # noqa: BLE001  通信・ハッシュ不一致・ディスク不足など。理由をそのまま見せる
+                self.bus.call.emit(lambda: self.say(f"起動しませんでした: {e}"))
+                return
+            self.bus.call.emit(lambda: self._launch(it))
+        if name and not umu.status(DATA, name)["prefix"]:
+            self.say("この作品用の専用環境を作ります（初回のみ。少し待ってください）")
+        if umu.proton_location(DATA, proton) is None:
+            self.say(f"{proton} を落とします（初めて使うとき。約 500〜600MB。落とし終わると起動します）")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _launch(self, it: dict) -> None:
+        proc = run_in_bottle(it["exe"], it["args"], locale=it.get("locale"), **env_kwargs(it))
         QTimer.singleShot(10000, lambda: self.check_launch_failure(proc))
         self.say(f'起動しました: {it["title"]}（窓が出るまで数十秒かかることがあります）')
         self.showMinimized()  # 起動した窓や小窓が Shelf の裏に隠れないように
 
     def check_launch_failure(self, proc) -> None:
         """起動してすぐ終わり、理由が「Flatpak から見えない場所」なら、許可の追加を案内する。"""
-        if proc.poll() is None:
+        if proc.poll() is None or BACKEND != "bottles":
             return
         try:
             tail = (DATA / "last-launch.log").read_text(encoding="utf-8", errors="replace")
@@ -797,7 +917,7 @@ class Shelf(QMainWindow):
             pass
         import platform
         from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
-        bver = re.search(r"Version:\s*(\S+)", run(["flatpak", "info", core.BOTTLES_APP]))
+        bver = re.search(r"Version:\s*(\S+)", run(["flatpak", "info", core.BOTTLES_APP])) if BACKEND == "bottles" else None
         flags = {k: bool(CFG.get(k, d)) for k, d in (("auto_update_check", False), ("app_update_check", True), ("hide_qtwebengine_ua", False))}
         return {
             "DL Shelf の版": APP_VERSION,
@@ -805,10 +925,14 @@ class Shelf(QMainWindow):
             "OS": f"{osr} / {platform.machine()} / kernel {platform.release()}",
             "デスクトップ": os.environ.get("XDG_CURRENT_DESKTOP", "?") + " / " + os.environ.get("XDG_SESSION_TYPE", "?"),
             "Python / Qt / PyQt": f"{platform.python_version()} / {QT_VERSION_STR} / {PYQT_VERSION_STR}",
-            "Flatpak": run(["flatpak", "--version"]) or "なし",
-            "Bottles": bver.group(1) if bver else "なし",
-            "ボトル": f"{BOTTLE}（ランナー: {core.bottle_runner(BOTTLE_DIR) or '?'}、既定: {self.default_runner() or '?'}）",
-            "入っているランナー": ", ".join(core.installed_runners(HOME)) or "なし",
+            **({"ゲームを動かす土台": f"umu {umu.UMU_VERSION} + {umu.PROTON_NAME}（固定）",
+                "取得済み": ", ".join(f"{k}={'あり' if v else 'なし'}" for k, v in umu.status(DATA).items()),
+                "既定のProton": default_proton(), "使えるProton": ", ".join(umu.installed_protons(DATA)) or "なし"}
+               if BACKEND == "umu" else {
+                "Flatpak": run(["flatpak", "--version"]) or "なし",
+                "Bottles": bver.group(1) if bver else "なし",
+                "ボトル": f"{BOTTLE}（ランナー: {core.bottle_runner(BOTTLE_DIR) or '?'}、既定: {self.default_runner() or '?'}）",
+                "入っているランナー": ", ".join(core.installed_runners(HOME)) or "なし"}),
             "7z": next((l.strip()[:40] for l in run([core.sevenzip(), "-h"]).splitlines() if "7-Zip" in l), "なし"),
             "設定（真偽のみ）": ", ".join(f"{k}={v}" for k, v in flags.items()),
             "作品数 / 動作中のゲーム": f"{len(self.items)} / {len(running_games())}",
@@ -945,7 +1069,7 @@ class Shelf(QMainWindow):
             if not ask_launch:
                 self.say("このアプリから起動したゲームが動いています。先に『ゲームを終了』を押してください")
             return ask_launch
-        left = core.bottle_leftovers(BOTTLE, HOME, core.own_pid_chain())
+        left = leftovers()
         if not left:
             if not ask_launch:
                 self.say("残りのプロセスはありません")
@@ -975,7 +1099,7 @@ class Shelf(QMainWindow):
             exe = it["exe"]
 
             def go():
-                run_in_bottle(exe, [])
+                run_in_bottle(exe, [], **env_kwargs(it))
                 self.say(f"インストーラーを実行: {exe.name}")
             self.with_runner(it.get("runner"), go, "インストーラーは実行しませんでした")
             self.showMinimized()
@@ -1201,17 +1325,39 @@ class Shelf(QMainWindow):
         for k, (label, _env) in core.LOCALES.items():
             loc.addItem(label, k)
         loc.setCurrentIndex(max(0, loc.findData(it["locale"])))
-        form.addRow("Wineの版（ランナー）", runner)
+        if BACKEND == "bottles":
+            form.addRow("Wineの版（ランナー）", runner)
         form.addRow("起動するexe", exe)
         form.addRow("ロケール（文字化けする作品用）", loc)
         form.addRow("起動オプション", args)
-        form.addRow(QLabel("※ランナーを変えると、次の起動のときにボトルの設定が切り替わります"))
+        pcombo = QComboBox()
+        if BACKEND == "umu":
+            have_p = umu.installed_protons(DATA)
+            pcombo.addItem(f"既定（{default_proton()}）", "")
+            for nm in have_p:
+                pcombo.addItem(nm + ("" if nm in umu.proton_catalog() or (umu.runtime_root(DATA) / nm).is_dir() else "（自分で入れたもの）"), nm)
+            for nm in umu.proton_catalog():
+                if nm not in have_p:
+                    pcombo.addItem(f"{nm}（未取得。初めて使うときに落とします）", nm)
+            pcombo.setCurrentIndex(max(0, pcombo.findData(it.get("proton") or "")))
+        own = QCheckBox("この作品だけの専用の環境にする（共通の環境で動かない作品用。次の起動で作ります）")
+        own.setChecked(bool(it.get("own_env")))
+        if BACKEND == "umu":
+            form.addRow("Wineの版（Proton）", pcombo)
+            form.addRow(QLabel("※既定と違う版を選ぶと、その作品専用の環境で動かします。環境の版が変わるときは、先に環境を控えます"))
+            form.addRow(own)
+            pb = QPushButton("部品を入れる…（動かない・DLLが無いと出るとき）")
+            pb.clicked.connect(lambda: self.parts_ui(it))
+            form.addRow(pb)
+        if BACKEND == "bottles":
+            form.addRow(QLabel("※ランナーを変えると、次の起動のときにボトルの設定が切り替わります"))
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(dlg.accept)
         bb.rejected.connect(dlg.reject)
         form.addRow(bb)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            fields = {"runner": runner.currentData() or None, "args": args.text().split(),
+            fields = {"runner": (runner.currentData() or None) if BACKEND == "bottles" else it["runner"] or None, "args": args.text().split(),
+                      **({"own_env": own.isChecked(), "proton": pcombo.currentData() or None} if BACKEND == "umu" else {}),
                       "locale": loc.currentData() or None}
             if exe.currentText():
                 fields.update(exe=exe.currentText(), installer=False)
@@ -1319,7 +1465,7 @@ class Shelf(QMainWindow):
             copied = game / f"_patcher_{exe.name}"
         shutil.copy2(exe, copied)
         try:
-            run_in_bottle(copied, [], cwd=game)
+            run_in_bottle(copied, [], cwd=game, **env_kwargs(it))
             log(f"パッチャーを起動しました: {exe.name}")
             self.bus.call.emit(self.showMinimized)
             self.ask_main(lambda: QMessageBox.information(
@@ -1487,7 +1633,7 @@ class Shelf(QMainWindow):
     # --- セーブ ---
     def saves_backup_ui(self, it: dict) -> None:
         toks = core.save_tokens(it["dir"], it["title"], it["exe"].stem if it["exe"] else "")
-        cands = core.find_save_candidates(it["dir"], BOTTLE_DIR, toks)
+        cands = core.find_save_candidates(it["dir"], work_prefix_dir(it), toks)
         if not cands:
             self.say("セーブらしき場所が見つかりませんでした（まだ遊んでいないか、特別な場所に保存する作品かもしれません）")
             return
@@ -1517,7 +1663,7 @@ class Shelf(QMainWindow):
 
         def work():
             try:
-                m = core.backup_saves(chosen, it["dir"], BOTTLE_DIR, dest, it["title"])
+                m = core.backup_saves(chosen, it["dir"], work_prefix_dir(it), dest, it["title"])
                 self.bus.log.emit(f"セーブをバックアップしました（{len(m['entries'])} か所）: {dest}")
             except Exception as e:  # noqa: BLE001
                 self.bus.log.emit(f"セーブのバックアップに失敗: {e}")
@@ -1546,14 +1692,78 @@ class Shelf(QMainWindow):
 
         def work():
             try:
-                core.restore_saves(b, it["dir"], BOTTLE_DIR, self.bus.log.emit)
+                core.restore_saves(b, it["dir"], work_prefix_dir(it), self.bus.log.emit)
             except Exception as e:  # noqa: BLE001
                 self.bus.log.emit(f"セーブの復元に失敗: {e}")
         threading.Thread(target=work, daemon=True).start()
 
+    def default_proton_ui(self) -> None:
+        """指定の無い作品が使う Proton（共通の環境の版）を選ぶ。既定は、固定した版。"""
+        names = list(dict.fromkeys([*umu.installed_protons(DATA), *umu.proton_catalog()]))
+        cur = default_proton()
+        sel, ok = QInputDialog.getItem(self, "既定のWineの版（Proton）",
+                                       "指定の無い作品が使う版を選んでください。\n"
+                                       f"（初期値は {umu.PROTON_NAME}。落としていない版は、次の起動のときに落とします）", names,
+                                       names.index(cur) if cur in names else 0, False)
+        if not ok or sel == cur:
+            return
+        if QMessageBox.question(self, "既定の版を変える",
+                                f"既定を {cur} から {sel} に変えます。\n共通の環境が {sel} で動くようになります。版が変わるときは、"
+                                "最初の起動の前に環境を丸ごと控えます（戻せます）。\n続けますか？") != QMessageBox.StandardButton.Yes:
+            return
+        core.save_setting(DATA, "default_proton", None if sel == umu.PROTON_NAME else sel)
+        self.say(f"既定のProtonを {sel} にしました。次の起動のときに切り替わります")
+        self.reload_library()
+
+    # --- 部品（Visual C++・.NET など。固定した Proton 同梱の winetricks で入れる） ---
+    def parts_ui(self, it: dict | None = None) -> None:
+        """動かない作品向けに、足りない部品を選んで入れる。GE-Proton が最初から持っているもの（DirectX 9〜11・XAudio など）は出さない。
+        it があって専用環境の作品なら、その専用環境に入れる。無ければ全作品で共通の環境に入れる。"""
+        if BACKEND != "umu":
+            return
+        name = env_name_for(it)
+        if not (umu.runtime_ready(DATA) and umu.status(DATA, name)["prefix"] and umu.proton_location(DATA, proton_for(it))):
+            self.say("ゲームを動かす部品がまだありません。先に『初期設定をやり直す』で用意してください")
+            return
+        if running_games() or leftovers():
+            self.say("ゲームや Wine が動いている間は入れられません。『残りのWineを片づける』のあとにもう一度どうぞ")
+            return
+        have = umu.parts_installed(DATA, name)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("部品を入れる" + (f"（{it['title']} の専用環境）" if name else "（全作品で共通の環境）"))
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("ふつうの作品には要りません。『DLLが無い』『.NET が必要』と出る、動画が出ない、などのときだけ選んでください。\n"
+                             "DirectX 9〜11・XAudio・DirectPlay・mono は、最初から入っています。\n"
+                             "選んだものは、部品の配布元（Microsoft など）から落として、" + ("この作品の専用環境" if name else "全作品で共通の環境") + "に入れます。"))
+        boxes = {}
+        for verb, (label, note) in umu.PARTS.items():
+            cb = QCheckBox(f"{label} — {note}" + ("（入っています）" if verb in have else ""))
+            cb.setChecked(verb in have)
+            cb.setEnabled(verb not in have)
+            boxes[verb] = cb
+            lay.addWidget(cb)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        verbs = [v for v, cb in boxes.items() if cb.isChecked() and v not in have]
+        if not verbs:
+            return
+        if QMessageBox.question(self, "部品を入れる", "次の部品を入れます。\n  " + "\n  ".join(umu.PARTS[v][0] for v in verbs)
+                                + "\n\n落とすのに時間がかかることがあります。続けますか？") != QMessageBox.StandardButton.Yes:
+            return
+
+        def work():
+            ok, msg = umu.install_parts(DATA, base_game_env(), verbs, self.bus.log.emit, name=name, proton=proton_for(it))
+            self.bus.log.emit(("✓ " if ok else "✗ ") + msg)
+        threading.Thread(target=work, daemon=True).start()
+        self.say("部品を入れています。終わるとここに表示します（数分かかることがあります）")
+
     # --- 日本語フォント ---
     def fonts_ui(self) -> None:
-        if running_games() or core.bottle_leftovers(BOTTLE, HOME, core.own_pid_chain()):
+        if running_games() or leftovers():
             self.say("ゲームや Wine が動いている間は設定できません。『残りのWineを片づける』のあとにもう一度どうぞ")
             return
         bundled = core.bundled_font(APP_DIR)
@@ -1569,13 +1779,16 @@ class Shelf(QMainWindow):
         def work():
             if bundled:
                 core.install_bundled_font(BOTTLE_DIR, bundled, self.bus.log.emit)
-            core.apply_fonts(BOTTLE, BOTTLE_DIR, self.bus.log.emit, family)
+            if BACKEND == "umu":
+                umu.apply_fonts(DATA, base_game_env(), self.bus.log.emit, family, proton=default_proton())
+            else:
+                core.apply_fonts(BOTTLE, BOTTLE_DIR, self.bus.log.emit, family)
         threading.Thread(target=work, daemon=True).start()
 
     # --- RPGツクールの RTP（公式配布のものだけ） ---
     def rtp_ui(self, it: dict | None = None) -> None:
         """公式の RTP を選んで、ダウンロード → 展開 → このボトルでインストーラーを実行する。必ず先に内容を見せる。"""
-        installed = core.rtp_installed(BOTTLE_DIR)
+        installed = core.rtp_installed(work_prefix_dir(it))
         need = core.rtp_needed(it["dir"]) if it else None
         kinds = list(core.RTP_SOURCES)
         labels = [f'{core.RTP_SOURCES[k]["name"]}（約{core.RTP_SOURCES[k]["mb"]}MB）' + ("  ←この作品に必要" if k == need else "") +
@@ -1618,7 +1831,7 @@ class Shelf(QMainWindow):
                 if not self.align_runner_blocking(it.get("runner") if it else None):
                     log("ランナーを揃えられなかったので、RTPのインストーラーは実行しませんでした")
                     return
-                run_in_bottle(out / exe, [])
+                run_in_bottle(out / exe, [], **env_kwargs(it))
                 log(f"RTPのインストーラーを起動しました: {exe}（画面の指示で進めてください。終わったら『ボトル → RTP』で入っているか確認できます）")
                 self.bus.call.emit(self.showMinimized)
             except Exception as e:  # noqa: BLE001
@@ -1807,6 +2020,8 @@ class Shelf(QMainWindow):
 
 def offer_flatpak_access(parent=None) -> bool:
     """作品の置き場が Bottles（Flatpak）から見えるか確かめ、見えなければ、許可の追加を確認してから行う。見える状態なら True。"""
+    if BACKEND != "bottles":
+        return True
     target = core.access_dir(GAMES, HOME)
     if core.flatpak_sees(GAMES) is not False:
         return True
@@ -1823,6 +2038,43 @@ def offer_flatpak_access(parent=None) -> bool:
     return ok
 
 
+def setup_umu_ui() -> None:
+    """umu と Proton（固定版）を落として保存し、ゲーム用の環境を作る。足りないものだけを行う。"""
+    st = umu.status(DATA)
+    if umu.runtime_ready(DATA) and st["prefix"]:
+        return
+    if QMessageBox.question(
+            None, "ゲームを動かす部品を落とす",
+            f"ゲームを動かす部品（umu {umu.UMU_VERSION} と {umu.PROTON_NAME}）を、公式の配布元から落として、このPCに保存します。\n"
+            "落とすのは約 1.3GB で、数分から十数分かかります。落としたものは SHA-256 で確かめ、版は固定されます。\n"
+            f"保存先: {DATA}\n\n落としますか？（あとから『ボトル → 初期設定をやり直す』でもできます）") != QMessageBox.StandardButton.Yes:
+        return
+    dlg = QProgressDialog("部品を落として、環境を作っています…（数分かかります）", None, 0, 0)
+    dlg.setWindowTitle("DL Shelf")
+    dlg.setCancelButton(None)
+    dlg.show()
+    box: dict = {}
+
+    def work():
+        try:
+            umu.ensure_runtime(DATA, print)
+            box["r"] = umu.init_prefix(DATA, base_game_env(), print)
+        except Exception as e:  # 通信・ハッシュ不一致など。理由をそのまま見せる
+            box["r"] = (False, f"部品を用意できませんでした: {e}")
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    while th.is_alive():
+        QApplication.processEvents()
+        time.sleep(0.05)
+    dlg.close()
+    ok, msg = box["r"]
+    if ok and core.bundled_font(APP_DIR):
+        core.install_bundled_font(BOTTLE_DIR, core.bundled_font(APP_DIR), print)
+        if umu.apply_fonts(DATA, base_game_env(), print, core.BUNDLED_FONT_FAMILY):
+            msg += "\n日本語フォントも設定しました。"
+    QMessageBox.information(None, "ゲームを動かす部品", msg)
+
+
 def first_run_setup(force: bool = False) -> bool:
     """最初の起動の案内。ライブラリの置き場をフォルダ選択で決め、必要なもの（Flatpak・Bottles・7z・ボトル）を確認して、
     ボトルが無ければ作るか聞く。設定ファイルは自動で書く。決めたら True。"""
@@ -1837,11 +2089,15 @@ def first_run_setup(force: bool = False) -> bool:
         return False
     core.apply_setup(HOME, Path(d))
     configure()
-    rep = core.env_report(HOME, BOTTLE)
+    rep = umu.env_report(DATA) if BACKEND == "umu" else core.env_report(HOME, BOTTLE)
     lines = [("✓ " if r["ok"] else "✗ ") + r["msg"] for r in rep]
-    missing = [r for r in rep if not r["ok"] and r["key"] != "bottle"]
+    missing = [r for r in rep if not r["ok"] and r["key"] not in ("bottle", "runtime")]
     QMessageBox.information(None, "必要なものの確認", "作品の置き場: " + d + "\n\n" + "\n".join(lines) +
                             ("\n\n足りないものを入れたあと、アプリを開き直してください。" if missing else ""))
+    if BACKEND == "umu":
+        if not missing:
+            setup_umu_ui()
+        return True
     bottle_ok = next(r["ok"] for r in rep if r["key"] == "bottle")
     bottles_ok = next(r["ok"] for r in rep if r["key"] == "bottles")
     if bottles_ok and not bottle_ok and QMessageBox.question(
@@ -1889,7 +2145,7 @@ def main() -> int:
             print(("上書き " if i["exists"] else "新規   ") + f'{i["dest"]}  ({core.human(i["size"])})')
         return 0
     if len(sys.argv) > 1 and sys.argv[1] == "--leftovers":  # 予行: ボトルの残りを数えるだけ
-        for x in core.bottle_leftovers(BOTTLE, HOME, core.own_pid_chain()):
+        for x in leftovers():
             print(x)
         return 0
     if os.environ.get("DLSHELF_NO_SANDBOX") == "1":  # ユーザー名前空間が使えない環境用（Web 部品の安全装置が弱くなる）

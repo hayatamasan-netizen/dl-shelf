@@ -58,7 +58,7 @@ install -m 644 "$WORK/dl/NotoSansJP-VF.ttf" "$APPDIR/usr/share/dl-shelf/fonts/No
 install -m 644 "$WORK/dl/NotoSansJP-OFL.txt" "$APPDIR/usr/share/dl-shelf/fonts/OFL.txt"
 
 echo "== アプリ本体"
-install -m 644 "$ROOT/shelf.py" "$ROOT/shelf_core.py" "$APPDIR/usr/share/dl-shelf/"
+install -m 644 "$ROOT/shelf.py" "$ROOT/shelf_core.py" "$ROOT/umu_runtime.py" "$APPDIR/usr/share/dl-shelf/"
 echo "$VERSION" > "$APPDIR/usr/share/dl-shelf/VERSION"
 install -m 755 "$HERE/AppRun" "$APPDIR/AppRun"
 install -m 644 "$HERE/dl-shelf.desktop" "$APPDIR/dl-shelf.desktop"

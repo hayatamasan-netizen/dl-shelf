@@ -21,6 +21,7 @@ jobs:
         run: |
           python3 tests/test_runner.py
           python3 tests/test_config.py
+          python3 tests/test_umu.py
 
       - name: Build AppImage
         run: |
