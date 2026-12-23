@@ -372,6 +372,151 @@ def browser_user_agent(default_ua: str, hide_qtwebengine: bool) -> str:
     return re.sub(r"\s*QtWebEngine/[\d.]+", "", default_ua) if hide_qtwebengine else default_ua
 
 
+# ---------------------------------------------------------------- アプリ自身の更新（GitHub Releases）
+APP_REPO_DEFAULT = "hayatamasan-netizen/dl-shelf"  # 公開後の置き場。設定 app_update_repo で変えられる
+_VER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+
+
+def app_version(app_dir: Path) -> str:
+    """配布物には VERSION ファイルが入っている。ソースから動かしているときは "dev"（更新の通知は出さない）。"""
+    try:
+        return (app_dir / "VERSION").read_text(encoding="utf-8").strip() or "dev"
+    except OSError:
+        return "dev"
+
+
+def parse_version(s: str) -> tuple | None:
+    m = _VER_RE.match((s or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def is_newer(current: str, latest: str) -> bool:
+    a, b = parse_version(current), parse_version(latest)
+    return bool(a and b and b > a)  # 版が読めない（dev など）ときは通知しない
+
+
+def github_json(url: str, opener=urllib.request.urlopen, timeout: float = 10):
+    req = urllib.request.Request(url, headers={"User-Agent": "dl-shelf", "Accept": "application/vnd.github+json"})
+    with opener(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def check_app_update(current: str, repo: str, opener=urllib.request.urlopen) -> dict | None:
+    """GitHub の最新の Release を見て、今より新しければ {version, page, appimage:{name,url,size}, sums:{name,url}} を返す。
+    非公開のリポジトリ（404）・ネットワークなし・形式違いなど、どんな失敗でも黙って None（エラーで騒がない）。"""
+    if parse_version(current) is None:
+        return None
+    try:
+        rel = github_json(f"https://api.github.com/repos/{repo}/releases/latest", opener)
+        tag = rel.get("tag_name", "")
+        if not is_newer(current, tag):
+            return None
+        assets = {a["name"]: a for a in rel.get("assets", [])}
+        app = next((a for n, a in assets.items() if n.endswith(".AppImage")), None)
+        sums = assets.get("SHA256SUMS")
+        ok_url = lambda u: isinstance(u, str) and u.startswith("https://github.com/")
+        return {"version": tag.lstrip("v"), "page": rel.get("html_url") or f"https://github.com/{repo}/releases",
+                "appimage": {"name": app["name"], "url": app["browser_download_url"], "size": app.get("size", 0)}
+                if app and ok_url(app.get("browser_download_url")) else None,
+                "sums": {"name": "SHA256SUMS", "url": sums["browser_download_url"]} if sums and ok_url(sums.get("browser_download_url")) else None}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def parse_sums(text: str) -> dict:
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line)
+        if m:
+            out[m.group(2)] = m.group(1).lower()
+    return out
+
+
+def fetch_sums(url: str, opener=urllib.request.urlopen) -> dict:
+    if not url.startswith("https://github.com/"):
+        raise ValueError("GitHub 以外の場所からは落としません")
+    req = urllib.request.Request(url, headers={"User-Agent": "dl-shelf"})
+    with opener(req, timeout=30) as r:
+        return parse_sums(r.read().decode("utf-8", "replace"))
+
+
+def env_without(env: dict, patterns: list) -> dict:
+    """設定 env_remove（変数名。末尾 * でその前方一致）に当たる環境変数を外した複製を返す。"""
+    import fnmatch
+    return {k: v for k, v in env.items() if not any(fnmatch.fnmatchcase(k, p) for p in (patterns or []))}
+
+
+def download_verified(url: str, want_sha: str, dest: Path, progress=None, opener=urllib.request.urlopen) -> None:
+    """url を dest へ落として SHA-256 を確かめる。一致しなければ dest を消して例外。"""
+    import hashlib
+    if not url.startswith("https://github.com/"):
+        raise ValueError("GitHub 以外の場所からは落としません")
+    h = hashlib.sha256()
+    req = urllib.request.Request(url, headers={"User-Agent": "dl-shelf"})
+    with opener(req, timeout=60) as r, open(dest, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+            h.update(chunk)
+            done += len(chunk)
+            if progress and total:
+                progress(done, total)
+    if h.hexdigest() != want_sha.lower():
+        dest.unlink(missing_ok=True)
+        raise ValueError("ダウンロードしたファイルの SHA-256 が一致しません（入れ替えはしません）")
+
+
+def replace_appimage(new_file: Path, target: Path) -> Path:
+    """動いている AppImage（target）を new_file で入れ替える。元のファイルは .prev として残す（戻せるように）。"""
+    prev = target.with_name(target.name + ".prev")
+    new_file.chmod(0o755)
+    if target.exists():
+        os.replace(target, prev)
+    try:
+        os.replace(new_file, target)
+    except OSError:
+        if prev.exists():
+            os.replace(prev, target)
+        raise
+    return prev
+
+
+# ---------------------------------------------------------------- 診断情報（個人が分かるものを伏せてコピーする）
+_RE_CODE = re.compile(r"\b[RVB]J\d{6,8}\b")
+_RE_MAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_RE_IPV4 = re.compile(r"(?<![\w./-])\d{1,3}(?:\.\d{1,3}){3}(?![\w.-])")  # Chrome/140.0.1.2 のような版は伏せない
+
+
+def redact(text: str, home: Path, paths: dict | None = None, terms: list | None = None) -> str:
+    """作品名・サークル名・作品コード・ユーザー名・ホームのパス・メール・IP を伏せる。
+    paths は {"<games>": 作品の置き場, ...}。terms は伏せたい文字列（作品名など）。"""
+    reps = [(str(p), label) for label, p in (paths or {}).items() if p and str(p) not in ("", ".", "/")]
+    reps.append((str(home), "~"))
+    for old, new in sorted(reps, key=lambda x: -len(x[0])):
+        text = text.replace(old, new)
+    for t in sorted({t for t in (terms or []) if t and len(t) >= 2}, key=len, reverse=True):
+        text = text.replace(t, "<作品/サークル>")
+    user = home.name
+    if len(user) >= 3:
+        text = re.sub(rf"(?<![\w-]){re.escape(user)}(?![\w-])", "<user>", text)
+    text = _RE_CODE.sub("<作品コード>", text)
+    text = _RE_MAIL.sub("<mail>", text)
+    return _RE_IPV4.sub("<ip>", text)
+
+
+def build_diagnostics(info: dict, log_tail: str, home: Path, paths: dict, terms: list) -> str:
+    """info（版・環境の事実の辞書）とログの末尾から、AI や人に貼るための診断情報の文章を作る。"""
+    head = ["# DL Shelf 診断情報",
+            "（作品名・作品コード・ユーザー名・ホームのパスなどは伏せてあります。貼る前に、念のため目を通してください）", ""]
+    body = [f"- {k}: {v}" for k, v in info.items()]
+    text = "\n".join(head + body + ["", "## ログの末尾", log_tail.strip() or "(なし)"])
+    return redact(text, home, paths, terms)
+
+
 # ---------------------------------------------------------------- 初回の案内（環境の確認・ボトル作成・ライブラリの場所）
 BOTTLES_APP = "com.usebottles.bottles"
 

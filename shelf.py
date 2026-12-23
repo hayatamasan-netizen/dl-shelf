@@ -23,7 +23,7 @@ import zipfile
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
 from PyQt6.QtWebEngineCore import QWebEngineDownloadRequest, QWebEnginePage, QWebEngineProfile
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
@@ -36,6 +36,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import shelf_core as core  # noqa: E402  パッチ・更新確認・セーブ・ボトルの後片づけ（画面を持たない部分）
 
 HOME = Path.home()
+APP_DIR = Path(__file__).resolve().parent
+APP_VERSION = core.app_version(APP_DIR)
 START_URL = "https://www.dlsite.com/maniax/"
 BOUGHT_URL = "https://www.dlsite.com/maniax/mypage/userbuy"
 
@@ -444,7 +446,7 @@ def scan_library() -> list[dict]:
 
 
 def run_in_bottle(exe: Path, args: list[str], cwd: Path | None = None, locale: str | None = None):
-    env = dict(os.environ)
+    env = core.env_without(dict(os.environ), CFG.get("env_remove") or [])  # 設定 env_remove: ゲームへ渡さない環境変数（例: リモートデスクトップの音の設定）
     env["LANG"] = "ja_JP.UTF-8"  # 日本語の作品が前提。作品ごとの指定は起動設定のロケールで
     # 日本語入力（fcitx）は、環境に指定が無いときだけ使う
     for k, v in {"GTK_IM_MODULE": "fcitx", "QT_IM_MODULE": "fcitx", "XMODIFIERS": "@im=fcitx"}.items():
@@ -536,6 +538,8 @@ class Shelf(QMainWindow):
         tabs.addTab(self.build_inbox(), "取り込み")
         self.tabs = tabs
         self.reload_library()
+        if CFG.get("app_update_check", True) and os.environ.get("DLSHELF_NO_APP_UPDATE") != "1":  # GitHub の Release だけを見る。失敗は黙って無視
+            QTimer.singleShot(6000, self.check_app_update_bg)
         if CFG.get("auto_update_check", False):  # 既定はオフ（DLsiteへの問い合わせは手動の「更新を確認」で）
             QTimer.singleShot(4000, lambda: self.check_updates_ui(auto=True))  # 起動の 4 秒後に、裏で 1 日 1 回だけ
 
@@ -562,6 +566,12 @@ class Shelf(QMainWindow):
         self.only_updates = QCheckBox("更新ありだけ")
         self.only_updates.toggled.connect(self.reload_library)
         bar.addWidget(self.only_updates)
+        self.app_update = None
+        self.app_btn = QPushButton("")
+        self.app_btn.setStyleSheet("color:#e53935;font-weight:bold")
+        self.app_btn.setVisible(False)
+        self.app_btn.clicked.connect(self.app_update_ui)
+        bar.addWidget(self.app_btn)
         self.update_label = QLabel("")
         self.update_label.setStyleSheet("color:#e53935;font-weight:bold")
         bar.addWidget(self.update_label)
@@ -571,6 +581,7 @@ class Shelf(QMainWindow):
         tmenu = QMenu(tool)
         tmenu.addAction("日本語フォントを設定（ダイアログの四角文字対策）", self.fonts_ui)
         tmenu.addAction("初期設定をやり直す…（作品の置き場・必要なものの確認）", self.redo_setup_ui)
+        tmenu.addAction("診断情報をコピー…（困ったときに AI などへ貼る用）", self.diagnostics_ui)
         tmenu.addAction("既定のWineの版を選ぶ…", self.default_runner_ui)
         auto = tmenu.addAction("起動時に自動で更新を確認する（次の起動から）")
         auto.setCheckable(True)
@@ -688,6 +699,128 @@ class Shelf(QMainWindow):
                 core.save_setting(DATA, "default_runner", cur)
             return cur
         return st["default_runner"]
+
+    # --- アプリ自身の更新（GitHub Releases だけを見る） ---
+    def check_app_update_bg(self) -> None:
+        repo = CFG.get("app_update_repo") or core.APP_REPO_DEFAULT
+
+        def work():
+            found = core.check_app_update(APP_VERSION, str(repo))
+            if found:
+                self.bus.call.emit(lambda: self.show_app_update(found))
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_app_update(self, found: dict) -> None:
+        self.app_update = found
+        self.app_btn.setText(f"アプリの更新あり: v{found['version']}")
+        self.app_btn.setVisible(True)
+        self.say(f"DL Shelf の新しい版 v{found['version']} があります（今は v{APP_VERSION}）。右上の『アプリの更新あり』ボタンで入れ替えられます")
+
+    def app_update_ui(self) -> None:
+        found = self.app_update
+        if not found:
+            return
+        target = os.environ.get("APPIMAGE")
+        if not (target and found.get("appimage") and found.get("sums")):
+            QMessageBox.information(self, "アプリの更新", f"新しい版 v{found['version']} があります。配布ページを開きます。\n"
+                                    "（AppImage で起動していないので、自動の入れ替えはできません）")
+            QDesktopServices.openUrl(QUrl(found["page"]))
+            return
+        app = found["appimage"]
+        if QMessageBox.question(
+                self, "アプリの更新", f"DL Shelf を v{APP_VERSION} から v{found['version']} に入れ替えます。\n\n"
+                f"{app['name']}（約{core.human(app['size'])}）を GitHub から落として、SHA-256 を確かめてから、今のファイルと入れ替えます。\n"
+                "今のファイルは「.prev」を付けて残します（戻せます）。入れ替えたあと、開き直してください。\n\n続けますか？") != QMessageBox.StandardButton.Yes:
+            return
+        self.app_btn.setEnabled(False)
+
+        def work():
+            log = self.bus.log.emit
+            tgt = Path(target)
+            tmp = tgt.with_name(tgt.name + ".new")
+            try:
+                want = core.fetch_sums(found["sums"]["url"]).get(app["name"])
+                if not want:
+                    raise ValueError("SHA256SUMS に、この AppImage の記載がありません")
+                last = [-1]
+
+                def prog(done, total):
+                    pct = done * 100 // total
+                    if pct // 10 != last[0]:
+                        last[0] = pct // 10
+                        log(f"アプリの更新を落としています… {pct}%")
+                core.download_verified(app["url"], want, tmp, prog)
+                core.replace_appimage(tmp, tgt)
+                log(f"入れ替えました（元のファイルは {tgt.name}.prev）。アプリを開き直してください")
+                self.bus.call.emit(lambda: self.app_btn.setVisible(False))
+            except Exception as e:  # noqa: BLE001
+                tmp.unlink(missing_ok=True)
+                log(f"アプリの更新に失敗しました（何も入れ替えていません）: {e}")
+            finally:
+                self.bus.call.emit(lambda: self.app_btn.setEnabled(True))
+        threading.Thread(target=work, daemon=True).start()
+
+    # --- 診断情報 ---
+    def diagnostic_info(self) -> dict:
+        def run(cmd):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+                return (r.stdout or r.stderr).strip()
+            except (OSError, subprocess.SubprocessError):
+                return ""
+        osr = ""
+        try:
+            m = re.search(r'^PRETTY_NAME="?([^"\n]+)"?', Path("/etc/os-release").read_text(encoding="utf-8"), re.M)
+            osr = m.group(1) if m else ""
+        except OSError:
+            pass
+        import platform
+        from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
+        bver = re.search(r"Version:\s*(\S+)", run(["flatpak", "info", core.BOTTLES_APP]))
+        flags = {k: bool(CFG.get(k, d)) for k, d in (("auto_update_check", False), ("app_update_check", True), ("hide_qtwebengine_ua", False))}
+        return {
+            "DL Shelf の版": APP_VERSION,
+            "起動方法": "AppImage" if os.environ.get("APPIMAGE") else "ソースから",
+            "OS": f"{osr} / {platform.machine()} / kernel {platform.release()}",
+            "デスクトップ": os.environ.get("XDG_CURRENT_DESKTOP", "?") + " / " + os.environ.get("XDG_SESSION_TYPE", "?"),
+            "Python / Qt / PyQt": f"{platform.python_version()} / {QT_VERSION_STR} / {PYQT_VERSION_STR}",
+            "Flatpak": run(["flatpak", "--version"]) or "なし",
+            "Bottles": bver.group(1) if bver else "なし",
+            "ボトル": f"{BOTTLE}（ランナー: {core.bottle_runner(BOTTLE_DIR) or '?'}、既定: {self.default_runner() or '?'}）",
+            "入っているランナー": ", ".join(core.installed_runners(HOME)) or "なし",
+            "7z": next((l.strip()[:40] for l in run([core.sevenzip(), "-h"]).splitlines() if "7-Zip" in l), "なし"),
+            "設定（真偽のみ）": ", ".join(f"{k}={v}" for k, v in flags.items()),
+            "作品数 / 動作中のゲーム": f"{len(self.items)} / {len(running_games())}",
+        }
+
+    def diagnostics_ui(self) -> None:
+        try:
+            tail = "\n".join((DATA / "shelf.log").read_text(encoding="utf-8", errors="replace").splitlines()[-80:])
+        except OSError:
+            tail = ""
+        terms = set()
+        for i in self.items:
+            terms.update(x for x in (i.get("title"), i.get("maker"), i.get("dir").name if i.get("dir") else None) if x)
+        text = core.build_diagnostics(self.diagnostic_info(), tail, HOME,
+                                      {"<games>": GAMES, "<inbox>": INBOX, "<data>": DATA, "<bottle>": BOTTLE_DIR}, sorted(terms))
+        QApplication.clipboard().setText(text)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("診断情報（コピー済み）")
+        dlg.resize(820, 560)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("次の内容をクリップボードにコピーしました。個人が分かりそうなものは伏せてありますが、貼る前に目を通してください。\n"
+                             "ChatGPT や Claude などに貼って、「DL Shelf で困っています」と聞いてみてください。"))
+        box = QPlainTextEdit()
+        box.setReadOnly(True)
+        box.setPlainText(text)
+        lay.addWidget(box)
+        bb = QDialogButtonBox()
+        copy = bb.addButton("もう一度コピー", QDialogButtonBox.ButtonRole.ActionRole)
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(text))
+        bb.addButton("閉じる", QDialogButtonBox.ButtonRole.RejectRole)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.exec()
 
     def redo_setup_ui(self) -> None:
         if first_run_setup(force=True):
