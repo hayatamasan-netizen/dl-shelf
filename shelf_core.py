@@ -488,7 +488,7 @@ def replace_appimage(new_file: Path, target: Path) -> Path:
 # ---------------------------------------------------------------- 診断情報（個人が分かるものを伏せてコピーする）
 _RE_CODE = re.compile(r"\b[RVB]J\d{6,8}\b")
 _RE_MAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_RE_IPV4 = re.compile(r"(?<![\w./-])\d{1,3}(?:\.\d{1,3}){3}(?![\w.-])")  # Chrome/140.0.1.2 のような版は伏せない
+_RE_IPV4 = re.compile(r"(?<![\w./-])\d{1,3}(?:\.\d{1,3}){3}(?![\w.-])")  # ブラウザの版（Chrome/ の後ろの数字）は伏せない
 
 
 def redact(text: str, home: Path, paths: dict | None = None, terms: list | None = None) -> str:
