@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DL Shelf
+Comment=DLsite向けの非公式ツール
+Exec=dl-shelf
+Icon=dl-shelf
+Categories=Game;Utility;
+Terminal=false

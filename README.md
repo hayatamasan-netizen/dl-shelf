@@ -22,7 +22,17 @@ Linux で、Flatpak 版の [Bottles](https://usebottles.com/)（Wine）を使っ
 - 更新の確認（手動。自動にもできます。初期設定はオフ）
 - 日本語フォントの設定、残った Wine プロセスの片づけ、RPG ツクールの RTP（公式配布元から）
 
-## 必要な環境
+## 最短手順（AppImage で使う）
+
+1. **Flatpak と Bottles を入れる。** Flatpak は <https://flatpak.org/setup/> の手順で入れます。そのあと `flatpak install flathub com.usebottles.bottles` で Bottles を入れて、Bottles を一度起動し、最初の設定を終えます。
+2. **AppImage をダウンロードする。** Releases ページの `DL_Shelf-<版>-x86_64.AppImage` を落として、実行できるようにします（`chmod +x DL_Shelf-*.AppImage`、またはファイルのプロパティで「実行を許可」）。
+3. **ダブルクリックで起動する。** 最初の起動で、作品を置くフォルダをフォルダ選択で決めます。必要なものの確認が出て、ボトルが無ければ作るか聞かれます（設定ファイルは書かなくて大丈夫です）。
+4. **DLsite にログインして、買った作品をダウンロードする。** 「DLsite」タブでログインします。ダウンロードしたものは「取り込み」を通って、ライブラリに並びます。
+5. **ライブラリで作品を選んで「起動」を押す。**
+
+うまく動かないときは、下の「注意点」と「AppImage について」を見てください。
+
+## 必要な環境（ソースから動かす場合）
 
 - Linux（KDE で動かしています。ほかのデスクトップでは未確認です）
 - Python 3.11 以上
@@ -56,6 +66,14 @@ Linux で、Flatpak 版の [Bottles](https://usebottles.com/)（Wine）を使っ
 
 - ボトルのランナー（Wine の版）は、起動のたびに、その作品の指定（無ければ既定）へ揃えます。ボトルは1つなので、揃えるとボトル全体の設定が変わります。ボトルの Wine が動いている間は、切り替えを断ります。
 - アプリ内ブラウザの名乗り（User-Agent）は、QtWebEngine の標準のままです。サイト側の変更で、ログインやダウンロードが動かなくなることがあります。そのときは、設定 `hide_qtwebengine_ua` を試せますが、効く保証はありません。
+
+## AppImage について
+
+- Python、PyQt6（Web 部品を含む）、7z は AppImage の中に入っています。**Bottles だけは入っていません**（Flatpak 版を別に入れてください）。
+- ファイルは 200MB 前後です。x86_64 の Linux 用で、glibc 2.34 以上（Ubuntu 22.04 / Debian 12 / Fedora 36 以降が目安）が必要です。
+- 起動しないときは、`libfuse2` が無い可能性があります。`./DL_Shelf-*.AppImage --appimage-extract-and-run` で、FUSE なしで起動できます。
+- Ubuntu 24.04 など、ユーザー名前空間を制限している環境では、「安全装置（サンドボックス）が使えない」というメッセージを出して終了します。制限を緩める方法（`sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`）か、環境変数 `DLSHELF_NO_SANDBOX=1` をつけて起動する方法があります。後者は、アプリ内ブラウザの安全装置が弱くなるので、自己責任で使ってください。
+- 配布物は、GitHub Actions がタグから自動で作ります（`.github/workflows/release.yml`、手順は `packaging/appimage/build.sh`）。部品の版とハッシュは固定してあります。
 
 ## テスト
 

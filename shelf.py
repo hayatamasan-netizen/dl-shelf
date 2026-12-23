@@ -29,29 +29,37 @@ from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QPlainTextEdit, QPushButton, QTabWidget, QToolButton, QVBoxLayout, QWidget,
+    QPlainTextEdit, QProgressDialog, QPushButton, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import shelf_core as core  # noqa: E402  パッチ・更新確認・セーブ・ボトルの後片づけ（画面を持たない部分）
 
 HOME = Path.home()
-CFG = core.load_config(HOME)  # 優先順位: 環境変数 DLSHELF_* > 設定ファイル > 既定値
-GAMES = core.cfg_path(CFG, "games_dir", "DLSHELF_GAMES", HOME / "Games" / "Game")
-INBOX = core.cfg_path(CFG, "inbox_dir", "DLSHELF_INBOX", HOME / "Games" / "inbox")
-DATA = core.cfg_path(CFG, "data_dir", "DLSHELF_DATA", HOME / ".local" / "share" / "dl-shelf")
-BOTTLE = os.environ.get("DLSHELF_BOTTLE") or CFG.get("bottle") or "Games"
-_bd = os.environ.get("DLSHELF_BOTTLES_DIR") or CFG.get("bottles_dir")
-core.set_bottles_dir_override(Path(str(_bd)).expanduser() if _bd else None)
 START_URL = "https://www.dlsite.com/maniax/"
 BOUGHT_URL = "https://www.dlsite.com/maniax/mypage/userbuy"
-LIB_JSON = DATA / "library.json"
-COVERS = DATA / "covers"
-BOTTLE_DIR = core.bottle_dir(HOME, BOTTLE)
-PATCH_BACKUPS = core.cfg_path(CFG, "backups_dir", "DLSHELF_BACKUPS", GAMES.parent / "patch-backups")  # 上書き前の退避
-SAVE_BACKUPS = core.cfg_path(CFG, "saves_dir", "DLSHELF_SAVES", GAMES.parent / "save-backups")
-UPDATE_STATE = DATA / "update-check.json"
-RTP_DIR = core.cfg_path(CFG, "rtp_dir", "DLSHELF_RTP", GAMES.parent / "rtp")  # 公式 RTP のダウンロードと展開先
+
+
+def configure() -> None:
+    """設定（優先順位: 環境変数 DLSHELF_* > 設定ファイル > 既定値）を読んで、パス類の変数を決める。初回の案内のあとにも呼ぶ。"""
+    global CFG, GAMES, INBOX, DATA, BOTTLE, LIB_JSON, COVERS, BOTTLE_DIR, PATCH_BACKUPS, SAVE_BACKUPS, UPDATE_STATE, RTP_DIR
+    CFG = core.load_config(HOME)
+    GAMES = core.cfg_path(CFG, "games_dir", "DLSHELF_GAMES", HOME / "Games" / "Game")
+    INBOX = core.cfg_path(CFG, "inbox_dir", "DLSHELF_INBOX", HOME / "Games" / "inbox")
+    DATA = core.cfg_path(CFG, "data_dir", "DLSHELF_DATA", HOME / ".local" / "share" / "dl-shelf")
+    BOTTLE = os.environ.get("DLSHELF_BOTTLE") or CFG.get("bottle") or "Games"
+    bd = os.environ.get("DLSHELF_BOTTLES_DIR") or CFG.get("bottles_dir")
+    core.set_bottles_dir_override(Path(str(bd)).expanduser() if bd else None)
+    LIB_JSON = DATA / "library.json"
+    COVERS = DATA / "covers"
+    BOTTLE_DIR = core.bottle_dir(HOME, BOTTLE)
+    PATCH_BACKUPS = core.cfg_path(CFG, "backups_dir", "DLSHELF_BACKUPS", GAMES.parent / "patch-backups")  # 上書き前の退避
+    SAVE_BACKUPS = core.cfg_path(CFG, "saves_dir", "DLSHELF_SAVES", GAMES.parent / "save-backups")
+    UPDATE_STATE = DATA / "update-check.json"
+    RTP_DIR = core.cfg_path(CFG, "rtp_dir", "DLSHELF_RTP", GAMES.parent / "rtp")  # 公式 RTP のダウンロードと展開先
+
+
+configure()
 LIB_LOCK = threading.RLock()
 PATCH_WORDS = re.compile(r"(パッチ|アップデート|更新|修正|追加DLC|DLC|patch|update)", re.I)
 ARCHIVE_EXT = (".zip", ".rar", ".7z", ".exe", ".lzh")
@@ -208,7 +216,7 @@ def extract(archive: Path, dest: Path, password: str | None = None) -> None:
             return
         except (zipfile.BadZipFile, NotImplementedError, RuntimeError):
             pass
-    cmd = ["7z", "x", "-y", f"-o{dest}"] + ([f"-p{password}"] if password else []) + [str(archive)]
+    cmd = [core.sevenzip(), "x", "-y", f"-o{dest}"] + ([f"-p{password}"] if password else []) + [str(archive)]
     r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if r.returncode != 0:
         out = (r.stderr or "") + (r.stdout or "")
@@ -562,6 +570,7 @@ class Shelf(QMainWindow):
         tool.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         tmenu = QMenu(tool)
         tmenu.addAction("日本語フォントを設定（ダイアログの四角文字対策）", self.fonts_ui)
+        tmenu.addAction("初期設定をやり直す…（作品の置き場・必要なものの確認）", self.redo_setup_ui)
         tmenu.addAction("既定のWineの版を選ぶ…", self.default_runner_ui)
         auto = tmenu.addAction("起動時に自動で更新を確認する（次の起動から）")
         auto.setCheckable(True)
@@ -679,6 +688,10 @@ class Shelf(QMainWindow):
                 core.save_setting(DATA, "default_runner", cur)
             return cur
         return st["default_runner"]
+
+    def redo_setup_ui(self) -> None:
+        if first_run_setup(force=True):
+            self.say("初期設定を保存しました。アプリを開き直すと、新しい置き場で始まります")
 
     def default_runner_ui(self) -> None:
         """既定のランナー（作品ごとの指定が無いときの版）を、ボトルに入っているものから選ぶ。"""
@@ -1558,6 +1571,47 @@ class Shelf(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
 
+def first_run_setup(force: bool = False) -> bool:
+    """最初の起動の案内。ライブラリの置き場をフォルダ選択で決め、必要なもの（Flatpak・Bottles・7z・ボトル）を確認して、
+    ボトルが無ければ作るか聞く。設定ファイルは自動で書く。決めたら True。"""
+    QMessageBox.information(
+        None, "DL Shelf へようこそ",
+        "最初に、作品を置く場所を決めます。\n\n"
+        "次の画面でフォルダを選んでください。その中に Game（作品）と inbox（取り込み前）を作ります。\n"
+        "あとから『ボトル → 初期設定をやり直す』で変えられます。")
+    d = QFileDialog.getExistingDirectory(None, "作品の置き場にするフォルダを選んでください", str(HOME / "Games" if (HOME / "Games").exists() else HOME))
+    if not d:
+        QMessageBox.information(None, "DL Shelf", "場所を決めなかったので、今回は既定の " + str(HOME / "Games") + " を使います。\n次の起動で、もう一度おたずねします。")
+        return False
+    core.apply_setup(HOME, Path(d))
+    configure()
+    rep = core.env_report(HOME, BOTTLE)
+    lines = [("✓ " if r["ok"] else "✗ ") + r["msg"] for r in rep]
+    missing = [r for r in rep if not r["ok"] and r["key"] != "bottle"]
+    QMessageBox.information(None, "必要なものの確認", "作品の置き場: " + d + "\n\n" + "\n".join(lines) +
+                            ("\n\n足りないものを入れたあと、アプリを開き直してください。" if missing else ""))
+    bottle_ok = next(r["ok"] for r in rep if r["key"] == "bottle")
+    bottles_ok = next(r["ok"] for r in rep if r["key"] == "bottles")
+    if bottles_ok and not bottle_ok and QMessageBox.question(
+            None, "ボトルを作る",
+            f"ゲームを動かす入れ物（ボトル）「{BOTTLE}」を作ります。\n"
+            "Bottles が必要な部品をダウンロードするので、数分かかることがあります。\n\n作りますか？") == QMessageBox.StandardButton.Yes:
+        dlg = QProgressDialog("ボトルを作っています…（数分かかることがあります）", None, 0, 0)
+        dlg.setWindowTitle("DL Shelf")
+        dlg.setCancelButton(None)
+        dlg.show()
+        box: dict = {}
+        th = threading.Thread(target=lambda: box.update(r=core.create_bottle(BOTTLE, print, HOME)), daemon=True)
+        th.start()
+        while th.is_alive():
+            QApplication.processEvents()
+            time.sleep(0.05)
+        dlg.close()
+        ok, msg = box["r"]
+        QMessageBox.information(None, "ボトル", msg)
+    return True
+
+
 def main() -> int:
     if len(sys.argv) > 2 and sys.argv[1] == "--ingest":  # 動作確認用: 画面なしで取り込む
         ingest(Path(sys.argv[2]), print)
@@ -1580,7 +1634,17 @@ def main() -> int:
         for x in core.bottle_leftovers(BOTTLE, HOME, core.own_pid_chain()):
             print(x)
         return 0
+    if os.environ.get("DLSHELF_NO_SANDBOX") == "1":  # ユーザー名前空間が使えない環境用（Web 部品の安全装置が弱くなる）
+        os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "") + " --no-sandbox").strip()
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest":  # 配布物の動作確認用: Qt と Web 部品が読み込めるかだけを見る
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication(sys.argv[:1])
+        QWebEngineProfile("selftest", app)
+        print("selftest OK: Qt", __import__("PyQt6.QtCore", fromlist=["x"]).QT_VERSION_STR, "| 7z:", core.sevenzip())
+        return 0
     app = QApplication(sys.argv)
+    if core.needs_setup(HOME):
+        first_run_setup()
     win = Shelf()
     win.showMaximized()
     return app.exec()

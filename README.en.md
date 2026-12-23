@@ -22,7 +22,17 @@ It is meant for people on Linux who run Windows works with the Flatpak version o
 - Update check (manual; can also run at startup. Off by default)
 - Japanese font setup, cleanup of leftover Wine processes, RPG Maker RTP (from the official source)
 
-## Requirements
+## Quick start (AppImage)
+
+1. **Install Flatpak and Bottles.** Set up Flatpak following <https://flatpak.org/setup/>, then run `flatpak install flathub com.usebottles.bottles`. Start Bottles once and finish its first-run setup.
+2. **Download the AppImage.** Get `DL_Shelf-<version>-x86_64.AppImage` from the Releases page and make it executable (`chmod +x DL_Shelf-*.AppImage`, or "Allow executing" in the file properties).
+3. **Double-click to start.** On the first start you pick the folder for your works with a folder chooser. It then shows a checklist and, if the bottle does not exist yet, offers to create it (no config file needed).
+4. **Log in to DLsite and download what you bought.** Use the "DLsite" tab. Downloads go through "Import" and show up in the library.
+5. **Select a work in the library and press "Launch".**
+
+If it does not work, see "Notes" and "About the AppImage" below.
+
+## Requirements (running from source)
 
 - Linux (developed on KDE; other desktops are untested)
 - Python 3.11+
@@ -56,6 +66,14 @@ Environment variables `DLSHELF_GAMES`, `DLSHELF_INBOX`, `DLSHELF_DATA`, `DLSHELF
 
 - Before every launch, the bottle's runner (Wine version) is set to the work's choice (or the default). There is one bottle, so this changes the whole bottle's setting. The switch is refused while a Wine process of the bottle is running.
 - The built-in browser keeps QtWebEngine's standard User-Agent. A change on the site's side may break login or downloads. You can try the `hide_qtwebengine_ua` setting then, but there is no guarantee it helps.
+
+## About the AppImage
+
+- Python, PyQt6 (including the web engine) and 7z are bundled. **Bottles is not bundled**; install the Flatpak version separately.
+- The file is around 200 MB, for x86_64 Linux with glibc 2.34 or newer (roughly Ubuntu 22.04 / Debian 12 / Fedora 36 or later).
+- If it does not start, `libfuse2` may be missing. `./DL_Shelf-*.AppImage --appimage-extract-and-run` runs it without FUSE.
+- On systems that restrict user namespaces (e.g. Ubuntu 24.04) it stops with a message that the sandbox is unavailable. Either relax the restriction (`sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`) or start with the environment variable `DLSHELF_NO_SANDBOX=1`. The latter weakens the built-in browser's safety net; use it at your own risk.
+- Release builds are made by GitHub Actions from tags (`.github/workflows/release.yml`; the steps are in `packaging/appimage/build.sh`). Component versions and hashes are pinned.
 
 ## Tests
 

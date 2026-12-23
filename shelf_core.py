@@ -372,6 +372,76 @@ def browser_user_agent(default_ua: str, hide_qtwebengine: bool) -> str:
     return re.sub(r"\s*QtWebEngine/[\d.]+", "", default_ua) if hide_qtwebengine else default_ua
 
 
+# ---------------------------------------------------------------- 初回の案内（環境の確認・ボトル作成・ライブラリの場所）
+BOTTLES_APP = "com.usebottles.bottles"
+
+
+def sevenzip() -> str:
+    """7z の場所。環境変数 DLSHELF_7Z > PATH の 7z > 7zz（AppImage には 7zz を同梱している）。"""
+    return os.environ.get("DLSHELF_7Z") or shutil.which("7z") or shutil.which("7zz") or "7z"
+
+
+def needs_setup(home: Path) -> bool:
+    """最初の起動の案内が要るか。設定ファイルでパスを決めている人や、環境変数で指定している人には出さない。"""
+    cfg = load_config(home)
+    return not (cfg.get("setup_done") or cfg.get("games_dir") or os.environ.get("DLSHELF_GAMES"))
+
+
+def bottles_status() -> str:
+    """"ok" / "no-flatpak" / "no-bottles"。Flatpak 版の Bottles が入っているかだけを見る（何も入れない）。"""
+    if not shutil.which("flatpak"):
+        return "no-flatpak"
+    try:
+        r = subprocess.run(["flatpak", "info", BOTTLES_APP], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return "no-bottles"
+    return "ok" if r.returncode == 0 else "no-bottles"
+
+
+def env_report(home: Path, bottle: str, bstatus: str | None = None) -> list:
+    """必要なものの確認結果。[{"key", "ok", "msg"}]。入れ方の案内つき（このツールは何も入れない）。"""
+    bs = bstatus or bottles_status()
+    rep = [
+        {"key": "flatpak", "ok": bs != "no-flatpak",
+         "msg": "Flatpak" if bs != "no-flatpak" else "Flatpak が入っていません。お使いの Linux の手順で入れてください: https://flatpak.org/setup/"},
+        {"key": "bottles", "ok": bs == "ok",
+         "msg": "Bottles（Flatpak 版）" if bs == "ok" else
+         f"Bottles が入っていません。入れ方: flatpak install flathub {BOTTLES_APP}（入れたら Bottles を一度起動して、最初の設定を終えてください）"},
+        {"key": "7z", "ok": bool(shutil.which(sevenzip())) or Path(sevenzip()).exists(),
+         "msg": "7z" if (shutil.which(sevenzip()) or Path(sevenzip()).exists()) else
+         "7z が見つかりません。p7zip-full（Debian/Ubuntu）、p7zip（Fedora/Arch）などを入れてください"},
+        {"key": "bottle", "ok": (bottle_dir(home, bottle) / "bottle.yml").exists(),
+         "msg": f"ボトル {bottle}" if (bottle_dir(home, bottle) / "bottle.yml").exists() else f"ボトル {bottle} がまだありません"},
+    ]
+    return rep
+
+
+def create_bottle(bottle: str, log, home: Path | None = None) -> tuple:
+    """Bottles の公式コマンドでゲーム用のボトルを作る。Bottles が必要な部品をダウンロードするので、数分かかることがある。
+    (成功?, メッセージ) を返す。"""
+    try:
+        r = subprocess.run(["flatpak", "run", "--command=bottles-cli", BOTTLES_APP, "new",
+                            "--bottle-name", bottle, "--environment", "gaming"],
+                           capture_output=True, text=True, timeout=1800, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"ボトルを作れませんでした: {e}"
+    if r.returncode != 0:
+        return False, "ボトルを作れませんでした: " + (r.stderr or r.stdout)[-300:]
+    if not (bottle_dir(home or Path.home(), bottle) / "bottle.yml").exists():
+        return False, "コマンドは終わりましたが、ボトルが見つかりません。Bottles を開いて確認してください"
+    log(f"ボトル {bottle} を作りました")
+    return True, f"ボトル {bottle} を作りました"
+
+
+def apply_setup(home: Path, root: Path) -> None:
+    """ライブラリの置き場（root）を設定ファイルに書く。作品は root/Game、取り込み前は root/inbox。"""
+    save_config_key(home, "games_dir", str(root / "Game"))
+    save_config_key(home, "inbox_dir", str(root / "inbox"))
+    save_config_key(home, "setup_done", True)
+    (root / "Game").mkdir(parents=True, exist_ok=True)
+    (root / "inbox").mkdir(parents=True, exist_ok=True)
+
+
 def set_bottles_dir_override(p: Path | None) -> None:
     global _BOTTLES_OVERRIDE
     _BOTTLES_OVERRIDE = p
@@ -712,7 +782,7 @@ MISSING_WORDS = re.compile(r"(cannot find volume|missing volume|unexpected end o
 
 
 def seven_zip(args: list, timeout: int = 3600) -> subprocess.CompletedProcess:
-    return subprocess.run(["7z", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
+    return subprocess.run([sevenzip(), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
 
 
 def multipart_ready(first: Path) -> tuple:

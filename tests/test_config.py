@@ -49,6 +49,61 @@ chk("UA unchanged by default", c.browser_user_agent(ua, False) == ua)
 chk("UA: QtWebEngine removed when enabled", "QtWebEngine" not in c.browser_user_agent(ua, True) and "Chrome/134.0.0.0" in c.browser_user_agent(ua, True))
 chk("UA code path is gated by the setting", "hide_qtwebengine_ua" in (Path(__file__).resolve().parent.parent / "shelf.py").read_text())
 
+# ---- first-run setup helpers
+h2 = Path(tempfile.mkdtemp())
+for k in [k for k in os.environ if k.startswith("DLSHELF_")]: del os.environ[k]
+chk("needs_setup: fresh home", c.needs_setup(h2) is True)
+c.save_config_key(h2, "games_dir", "/x")
+chk("needs_setup: skipped when games_dir is set by hand", c.needs_setup(h2) is False)
+h3 = Path(tempfile.mkdtemp())
+os.environ["DLSHELF_GAMES"] = "/y"
+chk("needs_setup: skipped when DLSHELF_GAMES is set", c.needs_setup(h3) is False)
+del os.environ["DLSHELF_GAMES"]
+root = Path(tempfile.mkdtemp()) / "lib"
+c.apply_setup(h3, root)
+cfg3 = c.load_config(h3)
+chk("apply_setup writes config + folders", cfg3["games_dir"] == str(root / "Game") and cfg3["inbox_dir"] == str(root / "inbox")
+    and cfg3["setup_done"] is True and (root / "Game").is_dir() and (root / "inbox").is_dir())
+chk("needs_setup: done after setup", c.needs_setup(h3) is False)
+
+rep = {r["key"]: r for r in c.env_report(h3, "Games", "no-flatpak")}
+chk("env_report: no flatpak -> flatpak+bottles not ok, with install hint", not rep["flatpak"]["ok"] and not rep["bottles"]["ok"] and "flatpak.org" in rep["flatpak"]["msg"])
+rep = {r["key"]: r for r in c.env_report(h3, "Games", "no-bottles")}
+chk("env_report: no Bottles -> hint contains the install command", rep["flatpak"]["ok"] and not rep["bottles"]["ok"] and "flatpak install flathub com.usebottles.bottles" in rep["bottles"]["msg"])
+rep = {r["key"]: r for r in c.env_report(h3, "Games", "ok")}
+chk("env_report: no bottle yet -> only the bottle is missing", rep["bottles"]["ok"] and not rep["bottle"]["ok"])
+bdir = c.bottle_dir(h3, "Games"); bdir.mkdir(parents=True); (bdir / "bottle.yml").write_text("Name: Games\n")
+chk("env_report: bottle found", {r["key"]: r for r in c.env_report(h3, "Games", "ok")}["bottle"]["ok"])
+
+os.environ["DLSHELF_7Z"] = "/opt/x/7zz"
+chk("sevenzip: env override", c.sevenzip() == "/opt/x/7zz")
+del os.environ["DLSHELF_7Z"]
+
+import subprocess, shutil
+class R:  # fake CompletedProcess
+    def __init__(s, rc, out="", err=""): s.returncode, s.stdout, s.stderr = rc, out, err
+real_run, real_which = subprocess.run, shutil.which
+calls = []
+def fake_run(cmd, **kw):
+    calls.append(cmd)
+    if cmd[:3] == ["flatpak", "info", c.BOTTLES_APP]: return R(0)
+    if "new" in cmd: (c.bottle_dir(h4, "Mine")).mkdir(parents=True); (c.bottle_dir(h4, "Mine") / "bottle.yml").write_text("x"); return R(0)
+    return R(1)
+h4 = Path(tempfile.mkdtemp())
+subprocess.run, shutil.which = fake_run, (lambda n: "/usr/bin/" + n if n == "flatpak" else real_which(n))
+try:
+    chk("bottles_status ok when flatpak info succeeds", c.bottles_status() == "ok")
+    ok, msg = c.create_bottle("Mine", lambda m: None, h4)
+    nb = [x for x in calls if "new" in x][0]
+    chk("create_bottle: uses bottles-cli new --environment gaming (no runner/component names forced)",
+        ok and nb[:4] == ["flatpak", "run", "--command=bottles-cli", c.BOTTLES_APP] and "--bottle-name" in nb and nb[nb.index("--environment") + 1] == "gaming" and "--runner" not in nb)
+    subprocess.run = lambda cmd, **kw: R(1, "", "boom")
+    chk("create_bottle: failure is reported, not hidden", c.create_bottle("Zed", lambda m: None, h4)[0] is False)
+    shutil.which = lambda n: None
+    chk("bottles_status: no flatpak", c.bottles_status() == "no-flatpak")
+finally:
+    subprocess.run, shutil.which = real_run, real_which
+
 # no personal strings in the shipped code
 root = Path(__file__).resolve().parent.parent
 src = (root / "shelf.py").read_text() + (root / "shelf_core.py").read_text()
