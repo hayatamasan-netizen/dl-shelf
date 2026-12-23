@@ -1,0 +1,1590 @@
+#!/usr/bin/env python3
+"""DL Shelf: DLsite向けの非公式ツール。ブラウザでDL → 展開 → 配置 → ライブラリ → 起動 を1つにまとめる。
+
+配置: ~/Games/Game/<サークル名>/<作品名>/   取り込み前の置き場: ~/Games/inbox/
+起動: Bottles (Flatpak版) のボトルで exe を実行する（ボトル名は既定で "Games"）。
+ログイン情報はこのアプリ専用のプロファイル (~/.local/share/dl-shelf/profile) に残る。
+パスやボトル名は ~/.config/dl-shelf/config.json か環境変数 DLSHELF_* で変えられる（README 参照）。
+"""
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+
+from PyQt6.QtCore import QObject, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtWebEngineCore import QWebEngineDownloadRequest, QWebEnginePage, QWebEngineProfile
+from PyQt6.QtWebEngineWidgets import QWebEngineView
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QPlainTextEdit, QPushButton, QTabWidget, QToolButton, QVBoxLayout, QWidget,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shelf_core as core  # noqa: E402  パッチ・更新確認・セーブ・ボトルの後片づけ（画面を持たない部分）
+
+HOME = Path.home()
+CFG = core.load_config(HOME)  # 優先順位: 環境変数 DLSHELF_* > 設定ファイル > 既定値
+GAMES = core.cfg_path(CFG, "games_dir", "DLSHELF_GAMES", HOME / "Games" / "Game")
+INBOX = core.cfg_path(CFG, "inbox_dir", "DLSHELF_INBOX", HOME / "Games" / "inbox")
+DATA = core.cfg_path(CFG, "data_dir", "DLSHELF_DATA", HOME / ".local" / "share" / "dl-shelf")
+BOTTLE = os.environ.get("DLSHELF_BOTTLE") or CFG.get("bottle") or "Games"
+_bd = os.environ.get("DLSHELF_BOTTLES_DIR") or CFG.get("bottles_dir")
+core.set_bottles_dir_override(Path(str(_bd)).expanduser() if _bd else None)
+START_URL = "https://www.dlsite.com/maniax/"
+BOUGHT_URL = "https://www.dlsite.com/maniax/mypage/userbuy"
+LIB_JSON = DATA / "library.json"
+COVERS = DATA / "covers"
+BOTTLE_DIR = core.bottle_dir(HOME, BOTTLE)
+PATCH_BACKUPS = core.cfg_path(CFG, "backups_dir", "DLSHELF_BACKUPS", GAMES.parent / "patch-backups")  # 上書き前の退避
+SAVE_BACKUPS = core.cfg_path(CFG, "saves_dir", "DLSHELF_SAVES", GAMES.parent / "save-backups")
+UPDATE_STATE = DATA / "update-check.json"
+RTP_DIR = core.cfg_path(CFG, "rtp_dir", "DLSHELF_RTP", GAMES.parent / "rtp")  # 公式 RTP のダウンロードと展開先
+LIB_LOCK = threading.RLock()
+PATCH_WORDS = re.compile(r"(パッチ|アップデート|更新|修正|追加DLC|DLC|patch|update)", re.I)
+ARCHIVE_EXT = (".zip", ".rar", ".7z", ".exe", ".lzh")
+JUNK_EXE = re.compile(
+    r"(UnityCrashHandler|notification_helper|unins\d*|crashpad|vc_?redist|dxwebsetup|"
+    r"dotnetfx|ndp\d|vcredist|setup_?helper|nwjc|chromedriver)", re.I)
+INSTALLER_EXE = re.compile(r"(^|[^a-z])(setup|install)", re.I)
+SITES = ("maniax", "home", "soft", "girls", "bl", "pro", "books")
+
+
+def safe(name: str, limit: int = 80) -> str:
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+    return (name or "_")[:limit].rstrip(" .")
+
+
+def load_lib() -> dict:
+    try:
+        return json.loads(LIB_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_lib(lib: dict) -> None:
+    DATA.mkdir(parents=True, exist_ok=True)
+    LIB_JSON.write_text(json.dumps(lib, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def datetime_jst() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 9 * 3600))
+
+
+def update_entry(key: str, **fields) -> None:
+    """ライブラリの 1 作品の項目だけを、他の処理とぶつからないように書き換える。"""
+    with LIB_LOCK:
+        lib = load_lib()
+        lib.setdefault(key, {}).update(fields)
+        save_lib(lib)
+
+
+def fetch_meta(rj: str) -> dict | None:
+    """作品コードから作品名・サークル名・表紙URLを DLsite の公開情報で取る。取れなければ None。"""
+    for site in SITES:
+        url = f"https://www.dlsite.com/{site}/api/=/product.json?workno={rj}"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read().decode("utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("work_name"):
+            x = data[0]
+            img = (x.get("image_main") or {}).get("url") if isinstance(x.get("image_main"), dict) else None
+            if img and img.startswith("//"):
+                img = "https:" + img
+            return {"title": x["work_name"], "maker": x.get("maker_name") or "不明", "cover": img}
+    return None
+
+
+def fetch_cover(rj: str, url: str | None) -> None:
+    if not url:
+        return
+    COVERS.mkdir(parents=True, exist_ok=True)
+    dest = COVERS / f"{rj}.jpg"
+    if dest.exists():
+        return
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            dest.write_bytes(r.read())
+    except Exception:
+        pass
+
+
+def _norm(t: str) -> str:
+    t = unicodedata.normalize("NFKC", t).lower()
+    return re.sub(r"[\s\u3000～〜~!！?？・:：\-_【】\[\]()（）]", "", t)
+
+
+def search_candidates(title: str) -> list[str]:
+    """作品名でDLsiteを検索して、作品コードの候補を返す（公開の検索ページを読む）。"""
+    words = re.split(r"[～〜~\-―:：]", title)[0].strip() or title
+    url = ("https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/" + urllib.parse.quote(words[:40])
+           + "/order%5B0%5D/trend/options_and_or/and/per_page/30/page/1/from/fs.header")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Cookie": "adultchecked=1",
+                                                   "Accept-Language": "ja"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            html = r.read().decode("utf-8", "replace")
+    except Exception:
+        return []
+    return list(dict.fromkeys(re.findall(r'data-product_id="((?:RJ|VJ|BJ)\d{6,8})"', html)))[:8]
+
+
+def match_rj(maker: str, title: str):
+    """フォルダのサークル名・作品名に合う作品コードを探す。自信が持てなければ None。"""
+    best = None
+    for rj in search_candidates(title):
+        meta = fetch_meta(rj)
+        if not meta:
+            continue
+        t_score = difflib.SequenceMatcher(None, _norm(title), _norm(meta["title"])).ratio()
+        contains = _norm(title)[:12] and _norm(title)[:12] in _norm(meta["title"])
+        maker_ok = _norm(maker) != "" and (_norm(maker) == _norm(re.sub(r"[（(][^（）()]*[）)]", "", meta["maker"]))
+                                           or _norm(maker) in _norm(meta["maker"]))
+        score = t_score + (0.5 if maker_ok else 0) + (0.2 if contains else 0)
+        if (maker_ok and (t_score >= 0.45 or contains)) or t_score >= 0.9:
+            if not best or score > best[0]:
+                best = (score, rj, meta)
+    return best
+
+
+def find_covers(log) -> int:
+    """作品コード不明の作品について、コードと表紙を探して library.json に書く。"""
+    lib = load_lib()
+    found = 0
+    for it in scan_library():
+        info = lib.get(it["key"], {})
+        if info.get("rj") or info.get("rj_tried"):
+            continue
+        time.sleep(1.5)  # DLsite に負担をかけない
+        res = match_rj(it["maker"], it["title"])
+        ent = lib.setdefault(it["key"], {})
+        if res:
+            _, rj, meta = res
+            ent["rj"] = rj
+            fetch_cover(rj, meta.get("cover"))
+            found += 1
+            log(f"見つかりました: {it['title']} → {rj}（{meta['title'][:30]}）")
+        else:
+            ent["rj_tried"] = True
+            log(f"見つかりません: {it['title']}")
+        save_lib(lib)
+    return found
+
+
+def extract(archive: Path, dest: Path, password: str | None = None) -> None:
+    """zip は cp932 の名前に対応して展開し、ほかは 7z（rar・分割・パスワード付きも）で展開する。
+    パスワードが要る／違うときは core.NeedPassword を投げる。"""
+    if archive.suffix.lower() == ".zip" and not password:
+        try:
+            with zipfile.ZipFile(archive, metadata_encoding="cp932") as z:
+                # Windows で作られた zip は区切りが "\\" のことがある。"/" に直して、外へ出る名前は捨てる
+                for info in z.infolist():
+                    name = info.filename.replace("\\", "/")
+                    if name.startswith("/") or ".." in Path(name).parts:
+                        continue
+                    target = dest / name
+                    if name.endswith("/") or info.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with z.open(info) as src, open(target, "wb") as out:
+                        shutil.copyfileobj(src, out, 1 << 20)
+            return
+        except (zipfile.BadZipFile, NotImplementedError, RuntimeError):
+            pass
+    cmd = ["7z", "x", "-y", f"-o{dest}"] + ([f"-p{password}"] if password else []) + [str(archive)]
+    r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        out = (r.stderr or "") + (r.stdout or "")
+        if core.is_password_failure(out):
+            raise core.NeedPassword(wrong=bool(password))
+        raise RuntimeError("展開に失敗: " + out[-300:])
+
+
+def extract_asking(archive: Path, dest: Path, ask_password) -> None:
+    """extract に、パスワードの聞き直し（最大 4 回）を付けたもの。ask_password(名前, 前回違った?) → 文字列 / None。"""
+    pw = None
+    for _ in range(4):
+        try:
+            extract(archive, dest, pw)
+            return
+        except core.NeedPassword as e:
+            if ask_password is None:
+                raise RuntimeError("パスワード付きです（取り込みの画面から開くと、パスワードを聞きます）")
+            pw = ask_password(archive.name, e.wrong)
+            if not pw:
+                raise RuntimeError("パスワードが入力されなかったので、やめました")
+            for child in dest.iterdir():  # 途中まで出たものを消して、最初からやり直す
+                shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
+    raise RuntimeError("パスワードが合いませんでした（4 回）")
+
+
+def multipart_kind(name: str) -> str | None:
+    """'first' = 分割の最初のパーツ / 'other' = 2つ目以降 / None = 単独ファイル"""
+    n = name.lower()
+    m = re.search(r"\.part0*(\d+)\.(exe|rar)$", n)
+    if m:
+        return "first" if int(m.group(1)) == 1 else "other"
+    m = re.search(r"\.(7z|zip)\.0*(\d+)$", n)
+    if m:
+        return "first" if int(m.group(2)) == 1 else "other"
+    m = re.search(r"\.r(\d\d)$", n)
+    if m:
+        return "other"
+    return None
+
+
+def pick_exe(folder: Path) -> tuple[Path | None, bool]:
+    """起動する exe を選ぶ。戻り値: (exe, インストーラーだけか)"""
+    cands = []
+    for p in folder.rglob("*.exe"):
+        if len(p.relative_to(folder).parts) > 3 or JUNK_EXE.search(p.name):
+            continue
+        cands.append(p)
+    if not cands:
+        return None, False
+    games = [p for p in cands if not INSTALLER_EXE.search(p.stem)]
+    pool = games or cands
+    pool.sort(key=lambda p: (len(p.relative_to(folder).parts), -p.stat().st_size))
+    return pool[0], not games
+
+
+def ingest(archive: Path, log, ask_password=None) -> Path | None:
+    kind = multipart_kind(archive.name)
+    if kind == "other":
+        log(f"{archive.name}: 分割の2つ目以降なので、最初のパーツの取り込み時に使います")
+        return None
+    if kind == "first" or (kind is None and archive.suffix.lower() == ".rar" and archive.with_suffix(".r00").exists()):
+        # 全パーツがそろってから展開する（旧式の .rar + .r00 … もここ）
+        ok, msg = core.multipart_ready(archive)
+        if not ok:
+            log(f"{archive.name}: {msg}。残りをダウンロードしたら、もう一度取り込みます（今回は何も変えません）")
+            return None
+    rjm = re.search(r"(RJ|BJ|VJ|RE)\d{6,8}", archive.name, re.I)
+    rj = rjm.group(0).upper() if rjm else None
+    meta = fetch_meta(rj) if rj else None
+    title = safe(meta["title"]) if meta else safe(re.sub(r"\.(part0*1\.)?(zip|rar|7z|exe|lzh)$", "", archive.name, flags=re.I))
+    maker = safe(re.sub(r"[（(][^（）()]*@[^（）()]*[）)]", "", meta["maker"])) if meta else "不明"
+    log(f"取り込み: {archive.name} → {maker} / {title}" + ("" if meta else "（作品情報が取れなかったのでファイル名を使います）"))
+    GAMES.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="shelf-", dir=GAMES.parent))
+    try:
+        extract_asking(archive, tmp, ask_password)
+        root = tmp
+        entries = [e for e in tmp.iterdir() if e.name != "__MACOSX"]
+        if len(entries) == 1 and entries[0].is_dir():
+            root = entries[0]
+        target = GAMES / maker / title
+        n = 2
+        while target.exists():
+            target = GAMES / maker / f"{title} ({n})"
+            n += 1
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(root), str(target))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    exe, installer_only = pick_exe(target)
+    lib = load_lib()
+    key = str(target.relative_to(GAMES))
+    lib[key] = {"rj": rj, "exe": str(exe.relative_to(target)) if exe else None,
+                "installer": installer_only, "args": lib.get(key, {}).get("args", [])}
+    save_lib(lib)
+    if meta and rj:
+        fetch_cover(rj, meta.get("cover"))
+    done = INBOX / "done"
+    done.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.move(str(archive), str(done / archive.name))
+    except OSError:
+        pass
+    if kind == "first":
+        for sib in archive.parent.glob(re.sub(r"\.part0*1\.(exe|rar)$|\.(7z|zip)\.0*1$", "", archive.name, flags=re.I) + "*"):
+            if sib != archive and sib.is_file() and multipart_kind(sib.name) == "other":
+                try:
+                    shutil.move(str(sib), str(done / sib.name))
+                except OSError:
+                    pass
+    if kind is None and archive.suffix.lower() == ".rar":  # 旧式の分割（.rar + .r00 …）の残りのパーツも片づける
+        for sib in archive.parent.iterdir():
+            if re.fullmatch(re.escape(archive.stem) + r"\.r\d\d", sib.name, re.I):
+                try:
+                    shutil.move(str(sib), str(done / sib.name))
+                except OSError:
+                    pass
+    log("完了: " + str(target) + ("  ※インストーラー形式です。ライブラリで選んで『インストーラーを実行』" if installer_only else ""))
+    return target
+
+
+def badge_icon(cover: Path | None, update: bool) -> QIcon:
+    """表紙（無ければ灰色の板）を作り、更新ありなら右上の角に目立つ『更新』のバッジを描く。"""
+    pm = QPixmap(str(cover)) if cover else QPixmap()
+    if pm.isNull():
+        pm = QPixmap(180, 135)
+        pm.fill(QColor("#cfd3d7"))
+    if update:
+        pm = pm.scaled(180, 135, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(QBrush(QColor("#e53935")))
+        p.setPen(QColor("#ffffff"))
+        r = pm.rect().adjusted(pm.width() - 64, 4, -4, 0)
+        r.setHeight(24)
+        p.drawRoundedRect(r, 6, 6)
+        f = QFont()
+        f.setBold(True)
+        f.setPixelSize(15)
+        p.setFont(f)
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, "更新")
+        p.end()
+    return QIcon(pm)
+
+
+SIZES: dict = {}  # フォルダ容量の記憶（並べ替え用。起動中だけ）
+
+
+def dir_size(path: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def human(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024
+    return f"{n} B"
+
+
+def related_zips(rj: str) -> list:
+    done = INBOX / "done"
+    return sorted(done.glob(f"*{rj}*")) if rj and done.is_dir() else []
+
+
+def delete_work(it: dict, remove_zip: bool) -> str:
+    """作品のフォルダを消す。GAMES/サークル/作品 の形のものだけを対象にする。"""
+    d = Path(it["dir"])
+    if d.parent.parent != GAMES or not d.is_dir():
+        raise RuntimeError(f"安全のため削除しません: {d}")
+    shutil.rmtree(d)
+    try:
+        d.parent.rmdir()  # サークルのフォルダが空になったら消す
+    except OSError:
+        pass
+    lib = load_lib()
+    lib.pop(it["key"], None)
+    save_lib(lib)
+    SIZES.pop(it["key"], None)
+    removed = 0
+    if remove_zip:
+        for z in related_zips(it.get("rj", "")):
+            try:
+                z.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return f"削除しました: {it['title']}" + (f"（zip {removed} 件も削除）" if removed else "")
+
+
+def scan_library() -> list[dict]:
+    """GAMES/<サークル>/<作品>/ を走査して、ライブラリの一覧を作る。"""
+    lib = load_lib()
+    items = []
+    if not GAMES.is_dir():
+        return items
+    for maker in sorted(p for p in GAMES.iterdir() if p.is_dir()):
+        for work in sorted(p for p in maker.iterdir() if p.is_dir()):
+            key = str(work.relative_to(GAMES))
+            info = lib.get(key, {})
+            exe = work / info["exe"] if info.get("exe") else None
+            installer = info.get("installer", False)
+            if not exe or not exe.exists():
+                found, installer = pick_exe(work)
+                exe = found
+            cover = COVERS / f"{info['rj']}.jpg" if info.get("rj") else None
+            mtime = work.stat().st_mtime
+            items.append({"key": key, "maker": maker.name, "title": work.name, "dir": work,
+                          "rj": info.get("rj") or "", "mtime": mtime,
+                          "exe": exe, "installer": installer, "args": info.get("args", []),
+                          "runner": info.get("runner") or "", "locale": info.get("locale") or "",
+                          "site": info.get("site"),
+                          "latest": info.get("latest"), "seen": info.get("seen"),
+                          "update": core.update_flag(info.get("latest"), info.get("seen"), mtime),
+                          "cover": cover if cover and cover.exists() else None})
+    return items
+
+
+def run_in_bottle(exe: Path, args: list[str], cwd: Path | None = None, locale: str | None = None):
+    env = dict(os.environ)
+    env["LANG"] = "ja_JP.UTF-8"  # 日本語の作品が前提。作品ごとの指定は起動設定のロケールで
+    # 日本語入力（fcitx）は、環境に指定が無いときだけ使う
+    for k, v in {"GTK_IM_MODULE": "fcitx", "QT_IM_MODULE": "fcitx", "XMODIFIERS": "@im=fcitx"}.items():
+        env.setdefault(k, v)
+    # 作品ごとのロケール指定は flatpak の --env= で箱の中へ渡す（Bottles が LANG・LC_ALL などを Wine へ引き継ぐ設定）
+    cmd = ["flatpak", "run", *core.locale_env_args(locale), "--command=bottles-cli", "com.usebottles.bottles",
+           "run", "-b", BOTTLE, "-e", str(exe)]
+    if args:
+        cmd += ["--", *args]
+    proc = subprocess.Popen(cmd, env=env, cwd=str(cwd or exe.parent), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    RUNNING.append(proc)
+    return proc
+
+
+RUNNING: list = []  # このアプリが起動したゲーム（flatpak の箱ごとのプロセス）
+
+
+def running_games() -> list:
+    RUNNING[:] = [p for p in RUNNING if p.poll() is None]
+    return list(RUNNING)
+
+
+def stop_games() -> int:
+    """このアプリが起動したゲームを、箱ごと終了する（まず穏やかに、残れば強制）。"""
+    procs = running_games()
+    for p in procs:
+        try:
+            os.killpg(os.getpgid(p.pid), 15)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.time() + 6
+    while time.time() < deadline and any(p.poll() is None for p in procs):
+        time.sleep(0.3)
+    for p in procs:
+        if p.poll() is None:
+            try:
+                os.killpg(os.getpgid(p.pid), 9)
+            except (ProcessLookupError, PermissionError):
+                pass
+    # 箱を失ったあとに残る Wine のプロセス（このボトルのもの）を片づける
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            env = (entry / "environ").read_bytes().split(b"\0")
+            if any(e == f"WINEPREFIX={BOTTLE_DIR}".encode() for e in env):
+                os.kill(int(entry.name), 9)
+        except (OSError, ValueError):
+            continue
+    RUNNING.clear()
+    return len(procs)
+
+
+class WebPage(QWebEnginePage):
+    """target=_blank や window.open で開く新しい窓（DLsite Play など）を受け付けるページ。"""
+
+    def __init__(self, profile, parent, owner):
+        super().__init__(profile, parent)
+        self.owner = owner
+
+    def createWindow(self, _type):
+        return self.owner.open_popup()
+
+
+class Bus(QObject):
+    log = pyqtSignal(str)
+    refresh = pyqtSignal()
+    call = pyqtSignal(object)  # 別スレッドから「画面の側でこの関数を動かして」と頼む
+
+
+class Shelf(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("DL Shelf（DLsite向け・非公式）")
+        self.resize(1280, 860)
+        self.bus = Bus()
+        self.bus.log.connect(self.append_log)
+        self.bus.refresh.connect(self.reload_library)
+        self.bus.call.connect(lambda fn: fn())
+        self.items: list[dict] = []
+        self.checking_updates = False
+        self.update_hint = None  # 右クリックの『更新』で開いた作品（落ちてきたファイルの持ち主の第一候補）
+        self.active_dl = 0  # ダウンロード中の数（分割ファイルは、全部終わってから取り込む）
+        tabs = QTabWidget()
+        self.setCentralWidget(tabs)
+        tabs.addTab(self.build_library(), "ライブラリ")
+        tabs.addTab(self.build_browser(), "DLsite")
+        tabs.addTab(self.build_inbox(), "取り込み")
+        self.tabs = tabs
+        self.reload_library()
+        if CFG.get("auto_update_check", False):  # 既定はオフ（DLsiteへの問い合わせは手動の「更新を確認」で）
+            QTimer.singleShot(4000, lambda: self.check_updates_ui(auto=True))  # 起動の 4 秒後に、裏で 1 日 1 回だけ
+
+    # --- ライブラリ ---
+    def build_library(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        bar = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("作品名・サークル名で検索")
+        self.search.textChanged.connect(self.reload_library)
+        bar.addWidget(self.search, 1)
+        self.sort = QComboBox()
+        self.sort.addItems(["並び: 作品名", "並び: サークル名", "並び: 新しい順", "並び: 古い順", "並び: 容量が大きい順"])
+        self.sort.currentIndexChanged.connect(self.reload_library)
+        bar.addWidget(self.sort)
+        for text, fn in (("起動", self.launch_selected), ("インストーラーを実行", self.run_installer),
+                         ("起動オプション", self.edit_args), ("ゲームを終了", self.stop_ui), ("exeを選ぶ", self.choose_exe), ("表紙を探す", self.find_covers_ui),
+                         ("フォルダを開く", self.open_folder), ("削除", self.delete_ui), ("更新", self.reload_library),
+                         ("更新を確認", lambda: self.check_updates_ui(auto=False))):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            bar.addWidget(b)
+        self.only_updates = QCheckBox("更新ありだけ")
+        self.only_updates.toggled.connect(self.reload_library)
+        bar.addWidget(self.only_updates)
+        self.update_label = QLabel("")
+        self.update_label.setStyleSheet("color:#e53935;font-weight:bold")
+        bar.addWidget(self.update_label)
+        tool = QToolButton()
+        tool.setText("ボトル")
+        tool.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        tmenu = QMenu(tool)
+        tmenu.addAction("日本語フォントを設定（ダイアログの四角文字対策）", self.fonts_ui)
+        tmenu.addAction("既定のWineの版を選ぶ…", self.default_runner_ui)
+        auto = tmenu.addAction("起動時に自動で更新を確認する（次の起動から）")
+        auto.setCheckable(True)
+        auto.setChecked(bool(CFG.get("auto_update_check", False)))
+        auto.toggled.connect(lambda on: (core.save_config_key(HOME, "auto_update_check", bool(on)),
+                                         self.say("起動時の更新確認を" + ("オン" if on else "オフ") + "にしました（次の起動から）")))
+        tmenu.addAction("残りのWineを片づける", lambda: self.cleanup_ui(ask_launch=False))
+        tmenu.addAction("RPGツクールのRTPを入れる…", lambda: self.rtp_ui(None))
+        tool.setMenu(tmenu)
+        bar.addWidget(tool)
+        lay.addLayout(bar)
+        self.list = QListWidget()
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.show_context_menu)
+        self.list.setViewMode(QListWidget.ViewMode.IconMode)
+        self.list.setIconSize(QSize(180, 135))
+        self.list.setGridSize(QSize(210, 200))
+        self.list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.list.setWordWrap(True)
+        self.list.setMovement(QListWidget.Movement.Static)
+        self.list.itemDoubleClicked.connect(lambda _: self.launch_selected())
+        lay.addWidget(self.list, 1)
+        self.status = QPlainTextEdit()
+        self.status.setReadOnly(True)
+        self.status.setMaximumHeight(70)
+        lay.addWidget(self.status)
+        return w
+
+    def reload_library(self) -> None:
+        self.items = scan_library()
+        q = self.search.text().strip().lower()
+        self.list.clear()
+        mode = self.sort.currentIndex() if hasattr(self, "sort") else 0
+        if mode == 4:
+            self.ensure_sizes()
+        keyfun = {0: lambda i: i["title"].lower(), 1: lambda i: (i["maker"].lower(), i["title"].lower()),
+                  2: lambda i: -i["mtime"], 3: lambda i: i["mtime"],
+                  4: lambda i: -SIZES.get(i["key"], 0)}[mode]
+        n_update = sum(1 for i in self.items if i["update"])
+        only = getattr(self, "only_updates", None) is not None and self.only_updates.isChecked()
+        for it in sorted(self.items, key=keyfun):
+            if q and q not in (it["title"] + it["maker"] + it["rj"]).lower():
+                continue
+            if only and not it["update"]:
+                continue
+            li = QListWidgetItem(badge_icon(it["cover"], it["update"]), f'{it["title"]}\n[{it["maker"]}]')
+            li.setData(Qt.ItemDataRole.UserRole, it["key"])
+            tip = str(it["dir"])
+            if it["update"]:
+                tip += f'\n公開の更新日 {it["latest"]}（目安です。作品ページの変更でも変わることがあります）'
+            li.setToolTip(tip)
+            self.list.addItem(li)
+        if getattr(self, "update_label", None) is not None:
+            self.update_label.setText(f"更新あり {n_update} 件" if n_update else "")
+        if getattr(self, "tabs", None) is not None:
+            self.tabs.setTabText(0, f"ライブラリ（更新 {n_update}）" if n_update else "ライブラリ")
+
+    def current(self) -> dict | None:
+        li = self.list.currentItem()
+        if not li:
+            self.say("作品を選んでください")
+            return None
+        key = li.data(Qt.ItemDataRole.UserRole)
+        return next((i for i in self.items if i["key"] == key), None)
+
+    def say(self, msg: str) -> None:
+        self.status.appendPlainText(msg)
+
+    def launch_selected(self) -> None:
+        it = self.current()
+        if not it:
+            return
+        if not it["exe"]:
+            self.say("起動するexeが見つかりません。『exeを選ぶ』で指定してください")
+            return
+        if it["installer"]:
+            self.say("インストーラーしか見つかりません。『インストーラーを実行』を使ってください")
+            return
+        if running_games():
+            self.say("すでにゲームを起動中です。窓が出るまで待つか、『ゲームを終了』を押してください")
+            return
+        self.launch_work(it)
+
+    def launch_work(self, it: dict) -> None:
+        """起動前の後片づけ → 作品のランナー（Wine の版）に合わせる → 起動 → Shelf を最小化。"""
+        if not self.cleanup_ui(ask_launch=True):
+            return
+        self.with_runner(it.get("runner"), lambda: self.start_game(it), "起動しませんでした")
+
+    def with_runner(self, want: str | None, go, what: str) -> None:
+        """画面側から呼ぶ。作品の指定（無ければ既定）へボトルのランナーを揃えてから go() を動かす。
+        切り替えに時間がかかるので別スレッドで行う。揃えられなければ go() は動かさない。"""
+        default = self.default_runner()
+
+        def work():
+            ok = core.align_runner(BOTTLE, BOTTLE_DIR, HOME, want, default, self.bus.log.emit)
+            self.bus.call.emit(lambda: go() if ok else self.say(f"ランナーを揃えられなかったので、{what}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def align_runner_blocking(self, want: str | None) -> bool:
+        """作業用スレッドから呼ぶ版（パッチャー・RTP）。揃った（切り替え不要を含む）なら True。"""
+        return core.align_runner(BOTTLE, BOTTLE_DIR, HOME, want, self.default_runner(), self.bus.log.emit)
+
+    def start_game(self, it: dict) -> None:
+        run_in_bottle(it["exe"], it["args"], locale=it.get("locale"))
+        self.say(f'起動しました: {it["title"]}（窓が出るまで数十秒かかることがあります）')
+        self.showMinimized()  # 起動した窓や小窓が Shelf の裏に隠れないように
+
+    def default_runner(self) -> str | None:
+        """作品ごとに指定が無いときのランナー。最初に見たボトルの設定を覚えておく。"""
+        st = core.load_settings(DATA)
+        if not st.get("default_runner"):
+            cur = core.bottle_runner(BOTTLE_DIR)
+            if cur:
+                core.save_setting(DATA, "default_runner", cur)
+            return cur
+        return st["default_runner"]
+
+    def default_runner_ui(self) -> None:
+        """既定のランナー（作品ごとの指定が無いときの版）を、ボトルに入っているものから選ぶ。"""
+        installed = core.installed_runners(HOME)
+        if not installed:
+            self.say("ボトルに Wine の版（ランナー）が見つかりません")
+            return
+        cur = self.default_runner()
+        if cur and cur not in installed:
+            self.say(f"今の既定 {cur} はボトルに無いので、起動のときは Bottles標準の版を使っています")
+        labels = [r + ("  ← 今の既定" if r == cur else "") for r in installed]
+        sel, ok = QInputDialog.getItem(
+            self, "既定のWineの版", "作品ごとに指定が無いときに使う版を選んでください\n"
+            "（ボトルに入っている版だけ。新しい版のダウンロードはしません）:",
+            labels, installed.index(cur) if cur in installed else 0, False)
+        if not ok:
+            return
+        pick = installed[labels.index(sel)]
+        core.save_setting(DATA, "default_runner", pick)
+        self.say(f"既定のランナーを {pick} にしました。指定の無い作品は、次の起動のときにこの版へ揃います")
+
+    def cleanup_ui(self, ask_launch: bool = True) -> bool:
+        """ボトルの Wine や箱（bwrap）の残りを確認して、片づける。続けてよければ True。"""
+        if running_games():
+            if not ask_launch:
+                self.say("このアプリから起動したゲームが動いています。先に『ゲームを終了』を押してください")
+            return ask_launch
+        left = core.bottle_leftovers(BOTTLE, HOME, core.own_pid_chain())
+        if not left:
+            if not ask_launch:
+                self.say("残りのプロセスはありません")
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("前回の残り")
+        box.setIcon(QMessageBox.Icon.Question)
+        names = ", ".join(sorted({x["comm"] for x in left}))
+        box.setText(f"ボトル {BOTTLE} に前回の Wine や箱の残りが {len(left)} 件あります。\n（{names}）\n\n"
+                    "別の方法で起動中のゲームでなければ、片づけてから起動するのがおすすめです。")
+        yes = box.addButton("片づけて続ける" if ask_launch else "片づける", QMessageBox.ButtonRole.AcceptRole)
+        keep = box.addButton("そのまま続ける", QMessageBox.ButtonRole.DestructiveRole) if ask_launch else None
+        box.addButton("やめる", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is yes:
+            core.kill_pids([x["pid"] for x in left])
+            self.say(f"残りを片づけました（{len(left)} 件）")
+            return True
+        return bool(keep is not None and clicked is keep)
+
+    def run_installer(self) -> None:
+        it = self.current()
+        if it and it["exe"]:
+            if not self.cleanup_ui(ask_launch=True):
+                return
+            exe = it["exe"]
+
+            def go():
+                run_in_bottle(exe, [])
+                self.say(f"インストーラーを実行: {exe.name}")
+            self.with_runner(it.get("runner"), go, "インストーラーは実行しませんでした")
+            self.showMinimized()
+
+    def edit_args(self) -> None:
+        it = self.current()
+        if not it:
+            return
+        text, ok = QInputDialog.getText(self, "起動オプション", "この作品の起動オプション（空欄で無し）:",
+                                        text=" ".join(it["args"]))
+        if ok:
+            lib = load_lib()
+            lib.setdefault(it["key"], {})["args"] = text.split()
+            save_lib(lib)
+            self.reload_library()
+
+    def choose_exe(self) -> None:
+        it = self.current()
+        if not it:
+            return
+        exes = sorted(str(p.relative_to(it["dir"])) for p in it["dir"].rglob("*.exe"))
+        if not exes:
+            self.say("exeがありません")
+            return
+        sel, ok = QInputDialog.getItem(self, "exeを選ぶ", "起動するexe:", exes, 0, False)
+        if ok:
+            lib = load_lib()
+            ent = lib.setdefault(it["key"], {})
+            ent["exe"] = sel
+            ent["installer"] = False
+            save_lib(lib)
+            self.reload_library()
+
+    def ensure_sizes(self) -> None:
+        todo = [i for i in self.items if i["key"] not in SIZES]
+        if not todo or getattr(self, "sizing", False):
+            return
+        self.sizing = True
+        self.say("容量を数えています（初回だけ少しかかります）")
+
+        def work():
+            for i in todo:
+                SIZES[i["key"]] = dir_size(i["dir"])
+            self.sizing = False
+            self.bus.refresh.emit()
+        threading.Thread(target=work, daemon=True).start()
+
+    def delete_ui(self) -> None:
+        it = self.current()
+        if not it:
+            return
+        if running_games():
+            self.say("ゲームが動いています。先に『ゲームを終了』を押してください")
+            return
+        size = SIZES.get(it["key"]) or dir_size(it["dir"])
+        zips = related_zips(it["rj"])
+        box = QMessageBox(self)
+        box.setWindowTitle("作品を削除")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(f"『{it['title']}』を削除します。\n場所: {it['dir']}\n容量: {human(size)}\n\nこの操作は元に戻せません。")
+        cb = None
+        if zips:
+            cb = QCheckBox(f"ダウンロード済みのzipも消す（{human(sum(z.stat().st_size for z in zips))}）")
+            box.setCheckBox(cb)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.button(QMessageBox.StandardButton.Yes).setText("削除する")
+        box.button(QMessageBox.StandardButton.No).setText("やめる")
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        remove_zip = bool(cb and cb.isChecked())
+
+        def work():
+            try:
+                self.bus.log.emit(delete_work(it, remove_zip))
+            except Exception as e:
+                self.bus.log.emit(f"削除に失敗: {e}")
+            self.bus.refresh.emit()
+        threading.Thread(target=work, daemon=True).start()
+
+    def stop_ui(self) -> None:
+        n = stop_games()
+        self.say(f"ゲームを終了しました（{n} 件）" if n else "このアプリから起動したゲームはありません")
+
+    def find_covers_ui(self) -> None:
+        def work():
+            n = find_covers(self.bus.log.emit)
+            self.bus.log.emit(f"表紙探し完了: {n} 件")
+            self.bus.refresh.emit()
+        self.say("作品名で DLsite を検索して、表紙を探します（少し時間がかかります）")
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_folder(self) -> None:
+        it = self.current()
+        if it:
+            # Dolphin で開く（無ければ既定のファイルマネージャー）
+            prog = shutil.which("dolphin") or shutil.which("xdg-open")
+            subprocess.Popen([prog, str(it["dir"])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+
+    # --- 右クリックメニュー ---
+    def show_context_menu(self, pos) -> None:
+        li = self.list.itemAt(pos)
+        if not li:
+            return
+        self.list.setCurrentItem(li)
+        it = self.current()
+        if not it:
+            return
+        m = QMenu(self)
+        m.addAction("起動", self.launch_selected)
+        m.addAction("フォルダを開く（Dolphin）", self.open_folder)
+        m.addAction("DLsiteの作品ページを開く", lambda: self.open_work_page(it)).setEnabled(bool(it["rj"]))
+        m.addAction("更新（DLsiteで新しい版をダウンロード）…", lambda: self.update_work_ui(it)).setEnabled(bool(it["rj"]))
+        m.addSeparator()
+        m.addAction("パッチを当てる…", lambda: self.patch_ui(it))
+        has_bk = bool(core.list_backups(PATCH_BACKUPS, it["key"]))
+        m.addAction("パッチを元に戻す…", lambda: self.patch_backups_ui(it, "undo")).setEnabled(has_bk)
+        m.addAction("パッチの退避を消す…", lambda: self.patch_backups_ui(it, "drop")).setEnabled(has_bk)
+        m.addSeparator()
+        m.addAction("起動設定（Wineの版・exe・オプション）…", lambda: self.launch_settings_ui(it))
+        m.addAction("RPGツクールのRTPを入れる…", lambda: self.rtp_ui(it))
+        m.addAction("セーブをバックアップ…", lambda: self.saves_backup_ui(it))
+        m.addAction("セーブを復元…", lambda: self.saves_restore_ui(it))
+        m.addSeparator()
+        m.addAction("表紙を探す", lambda: self.find_cover_one(it))
+        if it["update"]:
+            m.addAction("更新ありを消す", lambda: (update_entry(it["key"], seen=it["latest"]), self.reload_library()))
+        m.addAction("削除", self.delete_ui)
+        m.exec(self.list.viewport().mapToGlobal(pos))
+
+    def open_work_page(self, it: dict) -> None:
+        site = it.get("site") or "maniax"
+        view = self.new_view()
+        self.add_tab(view)
+        view.setUrl(QUrl(f"https://www.dlsite.com/{site}/work/=/product_id/{it['rj']}.html"))
+        self.tabs.setCurrentIndex(1)
+
+    def update_work_ui(self, it: dict) -> None:
+        """Shelf のブラウザで作品ページと購入済みページを開く。ダウンロードのボタンは本人が押す（自動操作はしない）。
+        落ちてきたファイルは、取り込みの流れで新しい本体かパッチかを判定して、一覧を見せてから当てる。"""
+        site = it.get("site") or "maniax"
+        self.update_hint = it["key"]
+        first = self.new_view()
+        self.add_tab(first)
+        first.setUrl(QUrl(f"https://www.dlsite.com/{site}/work/=/product_id/{it['rj']}.html"))
+        second = self.new_view()
+        self.add_tab(second, focus=False)
+        second.setUrl(QUrl(BOUGHT_URL.replace("/maniax/", f"/{site}/")))
+        self.tabs.setCurrentIndex(1)
+        self.say(f"DLsiteで『{it['title']}』の新しい版（本体やパッチ）のダウンロードボタンを押してください。"
+                 "落ちたら、本体かパッチかを判定して、上書きされるファイルの一覧を見せてから当てます（ボタンは自動では押しません）")
+
+    def record_applied(self, it: dict) -> None:
+        """当てた時点の DLsite の更新日を『当てた日』として記録する。次の確認でそれより新しくなければ、更新ありの印は消える。"""
+        info = core.fetch_update_info(it["rj"], it.get("site")) if it.get("rj") else None
+        fields = {"seen": (info or {}).get("update_date") or it.get("latest") or datetime_jst()}
+        if info and info.get("update_date"):
+            fields.update(latest=info["update_date"], site=info.get("site"))
+        update_entry(it["key"], **fields)
+
+    def find_cover_one(self, it: dict) -> None:
+        if not it["rj"]:
+            self.find_covers_ui()  # 作品コードが無い作品は、名前で検索する
+            return
+
+        def work():
+            meta = fetch_meta(it["rj"])
+            if meta and meta.get("cover"):
+                (COVERS / f"{it['rj']}.jpg").unlink(missing_ok=True)
+                fetch_cover(it["rj"], meta["cover"])
+                self.bus.log.emit(f"表紙を取り直しました: {it['title']}")
+            else:
+                self.bus.log.emit(f"表紙が取れませんでした: {it['title']}")
+            self.bus.refresh.emit()
+        threading.Thread(target=work, daemon=True).start()
+
+    def ask_password_ui(self, name: str, wrong: bool = False):
+        """作業用スレッドから呼ぶ。パスワードを聞く（入力は伏せ字。保存しない）。やめたら None。"""
+        def ask():
+            text, ok = QInputDialog.getText(
+                self, "パスワード", f"{name}\nはパスワード付きです。" + ("\n（前に入力したパスワードは違いました）" if wrong else "") +
+                "\nパスワードを入力してください（保存はしません）:", QLineEdit.EchoMode.Password)
+            return text if ok and text else None
+        return self.ask_main(ask)
+
+    def ask_main(self, fn):
+        """作業用スレッドから呼ぶ。画面の側で fn を動かして、答えが出るまで待つ。"""
+        box, ev = {}, threading.Event()
+
+        def run():
+            try:
+                box["v"] = fn()
+            except Exception as e:  # noqa: BLE001
+                box["e"] = e
+            ev.set()
+        self.bus.call.emit(run)
+        ev.wait()
+        if "e" in box:
+            raise box["e"]
+        return box.get("v")
+
+    # --- 作品ごとの起動設定 ---
+    def launch_settings_ui(self, it: dict) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"起動設定: {it['title']}")
+        form = QFormLayout(dlg)
+        runner = QComboBox()
+        default = self.default_runner() or "ボトルの設定"
+        have = core.installed_runners(HOME)
+        eff = core.plan_runner(None, self.default_runner(), have, core.bottle_runner(BOTTLE_DIR))[0]
+        runner.addItem(f"既定（{default}）" if eff == default or not eff else f"既定（{default} は無いので {eff}）", "")
+        for r in have:
+            runner.addItem(r, r)
+        runner.setCurrentIndex(max(0, runner.findData(it["runner"])))
+        exe = QComboBox()
+        exes = sorted(str(p.relative_to(it["dir"])) for p in it["dir"].rglob("*.exe"))
+        exe.addItems(exes)
+        if it["exe"] and str(it["exe"].relative_to(it["dir"])) in exes:
+            exe.setCurrentText(str(it["exe"].relative_to(it["dir"])))
+        args = QLineEdit(" ".join(it["args"]))
+        loc = QComboBox()
+        for k, (label, _env) in core.LOCALES.items():
+            loc.addItem(label, k)
+        loc.setCurrentIndex(max(0, loc.findData(it["locale"])))
+        form.addRow("Wineの版（ランナー）", runner)
+        form.addRow("起動するexe", exe)
+        form.addRow("ロケール（文字化けする作品用）", loc)
+        form.addRow("起動オプション", args)
+        form.addRow(QLabel("※ランナーを変えると、次の起動のときにボトルの設定が切り替わります"))
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            fields = {"runner": runner.currentData() or None, "args": args.text().split(),
+                      "locale": loc.currentData() or None}
+            if exe.currentText():
+                fields.update(exe=exe.currentText(), installer=False)
+            update_entry(it["key"], **fields)
+            self.reload_library()
+
+    # --- パッチ ---
+    def patch_ui(self, it: dict) -> None:
+        if running_games():
+            self.say("ゲームが動いています。先に『ゲームを終了』を押してください")
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("パッチを当てる")
+        box.setText(f"『{it['title']}』に当てるパッチを選んでください。\n当てる前に、上書きされるファイルを一覧で確認できます。")
+        b_file = box.addButton("ファイルを選ぶ（zip/rar/7z/exe）", QMessageBox.ButtonRole.AcceptRole)
+        b_dir = box.addButton("フォルダを選ぶ", QMessageBox.ButtonRole.AcceptRole)
+        b_lib = box.addButton("ライブラリの別の作品を使う", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("やめる", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        c = box.clickedButton()
+        src = None
+        if c is b_file:
+            f, _ = QFileDialog.getOpenFileName(self, "パッチのファイル", str(INBOX / "done"),
+                                               "パッチ (*.zip *.rar *.7z *.exe *.lzh);;すべて (*)")
+            src = Path(f) if f else None
+        elif c is b_dir:
+            d = QFileDialog.getExistingDirectory(self, "パッチのフォルダ", str(GAMES))
+            src = Path(d) if d else None
+        elif c is b_lib:
+            others = [i for i in self.items if i["key"] != it["key"]]
+            labels = [f'{i["title"]}  [{i["maker"]}]' for i in others]
+            sel, ok = QInputDialog.getItem(self, "パッチとして使う作品", "ライブラリから選ぶ（中身は読むだけで、変えません）:",
+                                           labels, 0, False)
+            src = others[labels.index(sel)]["dir"] if ok else None
+        if src:
+            threading.Thread(target=self.patch_flow, args=(it, src), daemon=True).start()
+
+    def patch_flow(self, it: dict, src: Path) -> bool:
+        """作業用スレッドで動かす。確認の画面は ask_main で出す。成功したら True。"""
+        log = self.bus.log.emit
+        tmp = None
+        try:
+            if not src.exists():
+                raise RuntimeError(f"パッチが見つかりません: {src}")
+            staged, patcher = src, None
+            if src.is_file():
+                tmp = Path(tempfile.mkdtemp(prefix="shelf-patch-", dir=GAMES.parent))
+                try:
+                    extract_asking(src, tmp, self.ask_password_ui)
+                    staged = tmp
+                except Exception:
+                    if src.suffix.lower() == ".exe":
+                        staged, patcher = None, src  # 展開できない exe は、パッチャーとして実行する
+                    else:
+                        raise
+            if patcher is None:
+                plan = core.plan_patch(it["dir"], staged)
+                if plan["hit"] == 0 and plan["anchor"] == 0 and plan["patcher_exes"]:
+                    pe = plan["patcher_exes"][0]
+                    if self.ask_main(lambda: QMessageBox.question(
+                            self, "パッチャー？", f"ゲームの既存ファイルと一致するものがなく、{pe} という exe があります。\n"
+                            "exe形式のパッチャーとして、ゲームのフォルダで実行しますか？\n（『いいえ』ならファイルのコピーとして続けます）")
+                            == QMessageBox.StandardButton.Yes):
+                        patcher = Path(plan["root"]) / pe
+            if patcher is not None:
+                return self.run_patcher(it, patcher, log)
+            if not self.ask_main(lambda: self.preview_dialog(it, plan, src.name)):
+                log("パッチは当てませんでした")
+                return False
+            backup = PATCH_BACKUPS / core.safe_key(it["key"]) / core.now_stamp()
+            log(f"パッチを当てます: {it['title']}（退避先 {backup}）")
+            core.apply_patch(it["dir"], plan, backup, src.name, log)
+            self.record_applied(it)
+            log(f"パッチを当てました: 上書き {plan['overwrite']} 件 / 新規 {plan['new']} 件。"
+                "動作を確認したら、右クリックの『パッチの退避を消す…』で退避を消せます")
+            return True
+        except Exception as e:  # noqa: BLE001
+            log(f"パッチに失敗: {e}")
+            return False
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+            self.bus.refresh.emit()
+
+    def run_patcher(self, it: dict, exe: Path, log) -> bool:
+        game = it["dir"]
+        size = core.dir_size(game)
+        if not self.ask_main(lambda: QMessageBox.question(
+                self, "exe形式のパッチャー",
+                f"{exe.name} をゲームのフォルダで実行します（ゲームと同じボトル）。\n"
+                f"何を書き換えるか事前に分からないので、先にゲーム全体（{core.human(size)}）を退避します。\n"
+                "終わったあと、書き換えられたファイルだけを残して、元に戻せるようにします。\n\n続けますか？")
+                == QMessageBox.StandardButton.Yes):
+            return False
+        if not self.ask_main(lambda: self.cleanup_ui(ask_launch=True)):
+            return False
+        if not self.align_runner_blocking(it.get("runner")):
+            log("ランナーを揃えられなかったので、パッチャーは実行しませんでした（ゲームは何も変えていません）")
+            return False
+        backup = PATCH_BACKUPS / core.safe_key(it["key"]) / core.now_stamp()
+        snap = core.snapshot(game)
+        core.full_backup(game, backup, log)
+        copied = game / exe.name
+        if copied.exists():
+            copied = game / f"_patcher_{exe.name}"
+        shutil.copy2(exe, copied)
+        try:
+            run_in_bottle(copied, [], cwd=game)
+            log(f"パッチャーを起動しました: {exe.name}")
+            self.bus.call.emit(self.showMinimized)
+            self.ask_main(lambda: QMessageBox.information(
+                self, "パッチャー実行中", "パッチャーの操作が終わったら、このウィンドウの『OK』を押してください。\n"
+                "（OKを押すと、変わったファイルを調べて退避を整理します）"))
+        finally:
+            running_games()
+            copied.unlink(missing_ok=True)
+        core.finish_patcher(game, snap, backup, exe.name, log)
+        self.record_applied(it)
+        return True
+
+    def preview_dialog(self, it: dict, plan: dict, label: str) -> bool:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("パッチを当てる前の確認")
+        dlg.resize(860, 640)
+        lay = QVBoxLayout(dlg)
+        ow = [i for i in plan["items"] if i["exists"]]
+        nw = [i for i in plan["items"] if not i["exists"]]
+        head = (f"作品: {it['title']}\nパッチ: {label}\n{plan['note']}\n\n"
+                f"上書きされるファイル: {len(ow)} 件（今の中身は退避して、あとで元に戻せます）\n"
+                f"新しく増えるファイル: {len(nw)} 件（合計 {core.human(sum(i['size'] for i in nw))}）")
+        lab = QLabel(head)
+        lab.setWordWrap(True)
+        lay.addWidget(lab)
+        lines = []
+        for title, rows, fmt in (("【上書き】", ow, lambda i: f"{i['dest']}  ({core.human(i['old_size'])} → {core.human(i['size'])})"),
+                                 ("【新規】", nw, lambda i: f"{i['dest']}  ({core.human(i['size'])})")):
+            lines.append(f"{title} {len(rows)} 件")
+            lines += ["  " + fmt(i) for i in rows[:300]]
+            if len(rows) > 300:
+                lines.append(f"  … ほか {len(rows) - 300} 件")
+            lines.append("")
+        docs = [i["dest"] for i in plan["items"] if re.search(r"(readme|説明|はじめに)", i["dest"], re.I)]
+        if docs:
+            lines.append("【説明書らしきファイル】 " + ", ".join(docs[:5]))
+        text = QPlainTextEdit("\n".join(lines))
+        text.setReadOnly(True)
+        lay.addWidget(text, 1)
+        bb = QDialogButtonBox()
+        go = bb.addButton("このパッチを当てる", QDialogButtonBox.ButtonRole.AcceptRole)
+        cancel = bb.addButton("やめる", QDialogButtonBox.ButtonRole.RejectRole)
+        cancel.setDefault(True)
+        go.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        lay.addWidget(bb)
+        return dlg.exec() == QDialog.DialogCode.Accepted
+
+    def patch_backups_ui(self, it: dict, mode: str) -> None:
+        if running_games():
+            self.say("ゲームが動いています。先に『ゲームを終了』を押してください")
+            return
+        bks = core.list_backups(PATCH_BACKUPS, it["key"])
+        if not bks:
+            self.say("この作品に退避したパッチはありません")
+            return
+        labels = [f'{b["manifest"].get("time", "")[:16]} / {b["manifest"].get("label", "")} / 上書き{len(b["manifest"].get("overwritten", []))}件・'
+                  f'追加{len(b["manifest"].get("added", []))}件 / 退避{core.human(b["size"])} / {b["manifest"].get("status", "")}' for b in bks]
+        verb = "元に戻す" if mode == "undo" else "退避を消す"
+        sel, ok = QInputDialog.getItem(self, f"パッチを{verb}", f"どのパッチを{verb}か選んでください:", labels, 0, False)
+        if not ok:
+            return
+        b = bks[labels.index(sel)]
+        if mode == "undo":
+            msg = "このパッチで上書きされたファイルを元に戻し、新しく増えたファイルを消します。\n戻したあとは、同じ退避では二度戻せません。"
+        else:
+            msg = "退避した元のファイルを消します。消すと、このパッチは元に戻せなくなります。\n（パッチを当てたゲームの動作を確認したあとに使ってください）"
+        if QMessageBox.question(self, f"パッチを{verb}", f"{sel}\n\n{msg}\n\n続けますか？") != QMessageBox.StandardButton.Yes:
+            return
+
+        def work():
+            try:
+                if mode == "undo":
+                    core.undo_patch(it["dir"], b["dir"], self.bus.log.emit)
+                else:
+                    core.drop_backup(PATCH_BACKUPS, b["dir"])
+                    self.bus.log.emit(f"退避を消しました（{core.human(b['size'])} 空きました）")
+            except Exception as e:  # noqa: BLE001
+                self.bus.log.emit(f"失敗: {e}")
+            self.bus.refresh.emit()
+        threading.Thread(target=work, daemon=True).start()
+
+    # --- 取り込み時の同じ作品チェック ---
+    def maybe_patch_ingest(self, f: Path) -> bool:
+        """ダウンロードしたファイルが、ライブラリの作品のパッチ（または同じ作品）なら確認する。作業用スレッドで呼ぶ。
+        パッチとして処理したら True。普通に取り込むなら False。"""
+        if multipart_kind(f.name) == "other":
+            return False
+        if multipart_kind(f.name) == "first" and not core.multipart_ready(f)[0]:
+            return False  # パーツが足りない間は、確認せずに ingest 側の「足りません」の案内に任せる
+        m = re.search(r"(RJ|BJ|VJ|RE)\d{6,8}", f.name, re.I)
+        if not m:
+            return False
+        rj = m.group(0).upper()
+        items = scan_library()
+        cand = [i for i in items if i["rj"] == rj]
+        meta = fetch_meta(rj) if not cand else None
+        if not cand and meta and PATCH_WORDS.search(meta["title"]):
+            # パッチは作品コードが別なので、「元の作品名を含む題名」で持ち主を探す
+            t = _norm(meta["title"])
+            cand = [i for i in items if len(_norm(i["title"])) >= 4 and _norm(i["title"]) in t
+                    and not PATCH_WORDS.search(i["title"])]
+        if not cand:
+            return False
+        hinted = [i for i in cand if i["key"] == self.update_hint]
+        if hinted:
+            cand = hinted  # 『更新』で開いた作品のダウンロードなら、その作品を持ち主にする
+
+        def ask():
+            box = QMessageBox(self)
+            box.setWindowTitle("同じ作品が見つかりました")
+            names = "\n".join(f'・{i["title"]}' for i in cand[:5])
+            box.setText(f"{f.name}\n\nライブラリに、関係がありそうな作品があります:\n{names}\n\n"
+                        "パッチとして当てますか？ それとも別の作品として取り込みますか？")
+            p = box.addButton("パッチとして当てる", QMessageBox.ButtonRole.AcceptRole)
+            n = box.addButton("別の作品として取り込む", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton("やめる", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            c = box.clickedButton()
+            if c is p:
+                if len(cand) == 1:
+                    return "patch", cand[0]
+                labels = [i["title"] for i in cand]
+                sel, ok = QInputDialog.getItem(self, "どの作品に当てますか", "対象:", labels, 0, False)
+                return ("patch", cand[labels.index(sel)]) if ok else ("skip", None)
+            return ("new", None) if c is n else ("skip", None)
+        kind, target = self.ask_main(ask)
+        if kind == "new":
+            return False
+        if kind == "skip":
+            self.bus.log.emit(f"取り込みをやめました: {f.name}（取り込みフォルダに残します）")
+            return True
+        if self.patch_flow(target, f):
+            done = INBOX / "done"
+            done.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.move(str(f), str(done / f.name))
+            except OSError:
+                pass
+        return True
+
+    # --- 更新確認 ---
+    def check_updates_ui(self, auto: bool = False) -> None:
+        """公開の product.json の更新日を、作品ごとに 1.5 秒あけて裏で確認する。自動ダウンロードはしない。"""
+        if self.checking_updates or (auto and not core.should_auto_check(UPDATE_STATE)):
+            return
+        entries = [(i["key"], i["rj"], i["site"]) for i in self.items if i["rj"]]
+        if not entries:
+            return
+        self.checking_updates = True
+        self.bus.log.emit(f"更新を確認します（{len(entries)} 作品、1.5秒間隔。操作は続けられます）")
+
+        def work():
+            try:
+                n = core.check_updates(entries, update_entry, self.bus.log.emit)
+                if n:
+                    core.mark_checked(UPDATE_STATE)
+                flagged = sum(1 for i in scan_library() if i["update"])
+                self.bus.log.emit(f"更新確認が終わりました（{n}/{len(entries)} 作品で取得、更新ありの印: {flagged} 件）")
+            finally:
+                self.checking_updates = False
+            self.bus.refresh.emit()
+        threading.Thread(target=work, daemon=True).start()
+
+    # --- セーブ ---
+    def saves_backup_ui(self, it: dict) -> None:
+        toks = core.save_tokens(it["dir"], it["title"], it["exe"].stem if it["exe"] else "")
+        cands = core.find_save_candidates(it["dir"], BOTTLE_DIR, toks)
+        if not cands:
+            self.say("セーブらしき場所が見つかりませんでした（まだ遊んでいないか、特別な場所に保存する作品かもしれません）")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"セーブのバックアップ: {it['title']}")
+        dlg.resize(760, 420)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("バックアップする場所にチェックしてください（見つけた場所はすべて最初からチェック済みです）:"))
+        lw = QListWidget()
+        for c in cands:
+            li = QListWidgetItem(f'[{"ゲームのフォルダ" if c["where"] == "game" else "ボトル"}] {c["rel"]}  ({core.human(c["size"])})')
+            li.setFlags(li.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            li.setCheckState(Qt.CheckState.Checked)
+            lw.addItem(li)
+        lay.addWidget(lw, 1)
+        lay.addWidget(QLabel("※Unity の PlayerPrefs（レジストリに入るセーブ）は含まれません"))
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        chosen = [c for c, i in zip(cands, range(lw.count())) if lw.item(i).checkState() == Qt.CheckState.Checked]
+        if not chosen:
+            return
+        dest = SAVE_BACKUPS / core.safe_key(it["key"]) / core.now_stamp()
+
+        def work():
+            try:
+                m = core.backup_saves(chosen, it["dir"], BOTTLE_DIR, dest, it["title"])
+                self.bus.log.emit(f"セーブをバックアップしました（{len(m['entries'])} か所）: {dest}")
+            except Exception as e:  # noqa: BLE001
+                self.bus.log.emit(f"セーブのバックアップに失敗: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def saves_restore_ui(self, it: dict) -> None:
+        if running_games():
+            self.say("ゲームが動いています。先に『ゲームを終了』を押してください")
+            return
+        root = SAVE_BACKUPS / core.safe_key(it["key"])
+        bks = sorted((b for b in root.glob("*") if (b / "manifest.json").is_file()), reverse=True) if root.is_dir() else []
+        if not bks:
+            self.say("この作品のセーブのバックアップはありません")
+            return
+        labels = []
+        for b in bks:
+            m = json.loads((b / "manifest.json").read_text(encoding="utf-8"))
+            labels.append(f'{m.get("time", "")[:16]} / {len(m.get("entries", []))}か所 / {core.human(core.dir_size(b))}')
+        sel, ok = QInputDialog.getItem(self, "セーブを復元", "どの時点に戻しますか:", labels, 0, False)
+        if not ok:
+            return
+        b = bks[labels.index(sel)]
+        if QMessageBox.question(self, "セーブを復元", f"{sel} の状態に戻します。\n今のセーブは、上書きする前に別の場所へ控えます。\n\n続けますか？") \
+                != QMessageBox.StandardButton.Yes:
+            return
+
+        def work():
+            try:
+                core.restore_saves(b, it["dir"], BOTTLE_DIR, self.bus.log.emit)
+            except Exception as e:  # noqa: BLE001
+                self.bus.log.emit(f"セーブの復元に失敗: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
+    # --- 日本語フォント ---
+    def fonts_ui(self) -> None:
+        if running_games() or core.bottle_leftovers(BOTTLE, HOME, core.own_pid_chain()):
+            self.say("ゲームや Wine が動いている間は設定できません。『残りのWineを片づける』のあとにもう一度どうぞ")
+            return
+        if core.font_status(BOTTLE_DIR):
+            self.say("日本語フォントの代替は、すでに設定されています")
+            return
+        if QMessageBox.question(self, "日本語フォント", f"ボトル {BOTTLE} に、日本語フォントの代替（{core.FONT_TO}）を設定します。\n"
+                                "設定の前に、レジストリを控えます。続けますか？") != QMessageBox.StandardButton.Yes:
+            return
+        threading.Thread(target=lambda: core.apply_fonts(BOTTLE, BOTTLE_DIR, self.bus.log.emit), daemon=True).start()
+
+    # --- RPGツクールの RTP（公式配布のものだけ） ---
+    def rtp_ui(self, it: dict | None = None) -> None:
+        """公式の RTP を選んで、ダウンロード → 展開 → このボトルでインストーラーを実行する。必ず先に内容を見せる。"""
+        installed = core.rtp_installed(BOTTLE_DIR)
+        need = core.rtp_needed(it["dir"]) if it else None
+        kinds = list(core.RTP_SOURCES)
+        labels = [f'{core.RTP_SOURCES[k]["name"]}（約{core.RTP_SOURCES[k]["mb"]}MB）' + ("  ←この作品に必要" if k == need else "") +
+                  ("  [ボトルに入っています]" if installed[k] else "") for k in kinds]
+        sel, ok = QInputDialog.getItem(self, "RPGツクールのRTP", "入れるRTPを選んでください\n"
+                                       "（古いツクール製の作品で、起動しない・素材が無いと言われるとき用）:",
+                                       labels, kinds.index(need) if need else 0, False)
+        if not ok:
+            return
+        kind = kinds[labels.index(sel)]
+        src = core.RTP_SOURCES[kind]
+        if running_games():
+            self.say("ゲームが動いています。先に『ゲームを終了』を押してください")
+            return
+        if QMessageBox.question(
+                self, "RTPを入れる前の確認",
+                f"次のことをします:\n\n"
+                f"1. 公式の配布元からダウンロード\n    {src['url']}\n    （{src['name']} / 約{src['mb']}MB。公式ページ {core.RTP_PAGE} に載っているものです）\n"
+                f"2. {RTP_DIR / kind} に展開\n"
+                f"3. 中のインストーラーを、ボトル {BOTTLE} で実行（インストーラーの画面が出ます。画面の指示で進めてください）\n\n"
+                "RTPの利用条件（公式ページより）: ツクール製のゲームを遊ぶ目的で使う／再配布は禁止。\n\n続けますか？") != QMessageBox.StandardButton.Yes:
+            return
+
+        def work():
+            log = self.bus.log.emit
+            try:
+                zpath, digest = core.fetch_rtp(kind, RTP_DIR / "download", log)
+                out = RTP_DIR / kind
+                shutil.rmtree(out, ignore_errors=True)
+                out.mkdir(parents=True, exist_ok=True)
+                extract(zpath, out)
+                exes = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.suffix.lower() == ".exe" and len(p.relative_to(out).parts) <= 3)
+                if not exes:
+                    log(f"展開したフォルダにインストーラー(exe)が見つかりませんでした: {out}")
+                    return
+                exe = exes[0] if len(exes) == 1 else self.ask_main(
+                    lambda: QInputDialog.getItem(self, "インストーラーを選ぶ", "実行するインストーラー:", exes, 0, False)[0])
+                if not self.ask_main(lambda: self.cleanup_ui(ask_launch=True)):
+                    return
+                if not self.align_runner_blocking(it.get("runner") if it else None):
+                    log("ランナーを揃えられなかったので、RTPのインストーラーは実行しませんでした")
+                    return
+                run_in_bottle(out / exe, [])
+                log(f"RTPのインストーラーを起動しました: {exe}（画面の指示で進めてください。終わったら『ボトル → RTP』で入っているか確認できます）")
+                self.bus.call.emit(self.showMinimized)
+            except Exception as e:  # noqa: BLE001
+                log(f"RTPの導入に失敗: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
+    # --- ブラウザ ---
+    def build_browser(self) -> QWidget:
+        DATA.mkdir(parents=True, exist_ok=True)
+        INBOX.mkdir(parents=True, exist_ok=True)
+        self.profile = QWebEngineProfile("dl-shelf", self)
+        self.profile.setPersistentStoragePath(str(DATA / "profile"))
+        self.profile.setCachePath(str(DATA / "cache"))
+        self.profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
+        self.profile.setHttpAcceptLanguage("ja,en;q=0.8")
+        # 名乗り（User-Agent）は標準のまま。設定 hide_qtwebengine_ua が true のときだけ "QtWebEngine/x.y.z" を外す
+        ua = core.browser_user_agent(self.profile.httpUserAgent(), bool(CFG.get("hide_qtwebengine_ua", False)))
+        self.profile.setHttpUserAgent(ua)
+        self.bus.log.emit(f"[ブラウザ] 名乗り: {ua[:150]}")
+        self.profile.downloadRequested.connect(self.on_download)
+        self.zoom = 0.8
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        bar = QHBoxLayout()
+
+        def zoom(delta):
+            self.zoom = min(2.0, max(0.25, round(self.zoom + delta, 2)))
+            for i in range(self.btabs.count()):
+                self.btabs.widget(i).setZoomFactor(self.zoom)
+
+        def go(url):
+            self.cur().setUrl(QUrl(url))
+
+        for text, fn in (("◀", lambda: self.cur().back()), ("▶", lambda: self.cur().forward()),
+                         ("⟳", lambda: self.cur().reload()),
+                         ("−", lambda: zoom(-0.1)), ("＋", lambda: zoom(0.1)),
+                         ("トップ", lambda: go(START_URL)), ("購入済み", lambda: go(BOUGHT_URL))):
+            b = QToolButton()
+            b.setText(text)
+            b.clicked.connect(fn)
+            bar.addWidget(b)
+        self.url = QLineEdit()
+        self.url.returnPressed.connect(lambda: self.cur().setUrl(QUrl.fromUserInput(self.url.text())))
+        bar.addWidget(self.url, 1)
+        lay.addLayout(bar)
+        self.btabs = QTabWidget()
+        self.btabs.setTabsClosable(True)
+        self.btabs.setDocumentMode(True)
+        self.btabs.tabCloseRequested.connect(self.close_browser_tab)
+        self.btabs.currentChanged.connect(lambda _: self.url.setText(self.cur().url().toString()) if self.cur() else None)
+        lay.addWidget(self.btabs, 1)
+        first = self.new_view()
+        self.add_tab(first)
+        self.btabs.tabBar().setTabButton(0, self.btabs.tabBar().ButtonPosition.RightSide, None)  # 最初のタブは閉じられない
+        first.setUrl(QUrl(START_URL))
+        return w
+
+    def cur(self) -> QWebEngineView | None:
+        return self.btabs.currentWidget()
+
+    def new_view(self) -> QWebEngineView:
+        view = QWebEngineView()
+        view.setPage(WebPage(self.profile, view, self))
+        view.setZoomFactor(self.zoom)
+        view.urlChanged.connect(lambda u, v=view: self.url.setText(u.toString()) if v is self.cur() else None)
+        view.titleChanged.connect(lambda t, v=view: self.set_tab_title(v, t))
+        # 調査用: 読み込みの成否と移動先のアドレスだけを記録する（ページの中身やクッキーは記録しない）
+        view.loadFinished.connect(
+            lambda ok, v=view: self.bus.log.emit(f"[ブラウザ] 読み込み{'成功' if ok else '失敗'}: {v.url().toString()[:120]}"))
+        view.page().renderProcessTerminated.connect(
+            lambda st, code: self.bus.log.emit(f"[ブラウザ] 描画プロセスが終了: {st} {code}"))
+        return view
+
+    def add_tab(self, view: QWebEngineView, focus: bool = True) -> None:
+        idx = self.btabs.addTab(view, "読み込み中…")
+        if focus:
+            self.btabs.setCurrentIndex(idx)
+
+    def set_tab_title(self, view: QWebEngineView, title: str) -> None:
+        idx = self.btabs.indexOf(view)
+        if idx >= 0:
+            self.btabs.setTabText(idx, (title or "DLsite")[:18])
+            self.btabs.setTabToolTip(idx, title)
+
+    def close_browser_tab(self, idx: int) -> None:
+        if idx == 0:
+            return
+        view = self.btabs.widget(idx)
+        self.btabs.removeTab(idx)
+        view.deleteLater()
+
+    def open_popup(self) -> QWebEnginePage:
+        """新しい窓の要求（target=_blank など）は、ブラウザの新しいタブとして開く。"""
+        view = self.new_view()
+        self.add_tab(view)
+        self.bus.log.emit("[ブラウザ] 新しいタブを開きました")
+        return view.page()
+
+    def on_download(self, dl: QWebEngineDownloadRequest) -> None:
+        INBOX.mkdir(parents=True, exist_ok=True)
+        name = safe(dl.downloadFileName() or "download", 200)
+        dl.setDownloadDirectory(str(INBOX))
+        dl.setDownloadFileName(name)
+        dl.isFinishedChanged.connect(lambda d=dl: self.on_download_done(d))
+        self.active_dl += 1
+        dl.accept()
+        self.bus.log.emit(f"ダウンロード開始: {name}")
+        # ダウンロードを始めるためだけに開いた空のタブは、少し待ってから閉じる
+        origin = QWebEngineView.forPage(dl.page()) if dl.page() else None
+        if origin is not None:
+            QTimer.singleShot(2500, lambda v=origin: self.close_if_blank(v))
+
+    def close_if_blank(self, view: QWebEngineView) -> None:
+        idx = self.btabs.indexOf(view)
+        if idx > 0 and view.url().toString() in ("", "about:blank"):
+            self.close_browser_tab(idx)
+
+    def on_download_done(self, dl: QWebEngineDownloadRequest) -> None:
+        path = Path(dl.downloadDirectory()) / dl.downloadFileName()
+        self.active_dl = max(0, self.active_dl - 1)
+        if dl.state() != QWebEngineDownloadRequest.DownloadState.DownloadCompleted:
+            self.bus.log.emit(f"ダウンロード失敗: {path.name}")
+            return
+        self.bus.log.emit(f"ダウンロード完了: {path.name}")
+        key = core.multipart_family_key(path.name)
+        if key is None and path.suffix.lower() == ".rar" and path.with_suffix(".r00").exists():
+            key = unicodedata.normalize("NFC", path.stem).lower()  # 旧式の分割（.rar + .r00 …）の最初のパーツ
+        if key is not None:  # 分割ファイル: 全パーツがそろって、ほかのダウンロードも終わったら、自動で取り込む
+            if self.active_dl:
+                self.bus.log.emit("分割ファイルです。ほかのダウンロードが終わったら、パーツがそろっているか確認します")
+                return
+            firsts = [p for p in sorted(INBOX.glob("*")) if p.is_file() and (
+                (multipart_kind(p.name) == "first" and core.multipart_family_key(p.name) == key) or
+                (p.suffix.lower() == ".rar" and unicodedata.normalize("NFC", p.stem).lower() == key))]
+            if not firsts:
+                self.bus.log.emit("分割ファイルです。最初のパーツがまだ無いので、そろったら自動で取り込みます")
+                return
+            self.start_ingest(firsts[:1])
+            return
+        self.start_ingest([path])
+
+    # --- 取り込み ---
+    def build_inbox(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        b = QPushButton(f"取り込みフォルダ（{INBOX}）の中身をすべて処理")
+        b.clicked.connect(self.ingest_all)
+        lay.addWidget(b)
+        self.logbox = QPlainTextEdit()
+        self.logbox.setReadOnly(True)
+        lay.addWidget(self.logbox, 1)
+        return w
+
+    def append_log(self, msg: str) -> None:
+        for name in ("logbox", "status"):  # 画面の準備が終わる前に呼ばれても落ちないようにする
+            box = getattr(self, name, None)
+            if box is not None:
+                box.appendPlainText(msg)
+        try:  # 調査用: 同じ内容をファイルにも残す（ログイン情報は書かない）
+            DATA.mkdir(parents=True, exist_ok=True)
+            with open(DATA / "shelf.log", "a", encoding="utf-8") as f:
+                f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+        except OSError:
+            pass
+
+    def ingest_all(self) -> None:
+        files = sorted(p for p in INBOX.glob("*") if p.is_file() and p.suffix.lower() in ARCHIVE_EXT)
+        files = [p for p in files if multipart_kind(p.name) != "other"]
+        if not files:
+            self.append_log("取り込むファイルはありません")
+            return
+        self.start_ingest(files)
+
+    def start_ingest(self, files: list[Path]) -> None:
+        def work():
+            for f in files:
+                try:
+                    # ライブラリに同じ作品（またはその本体）があれば、パッチとして当てるか先に確認する
+                    if not self.maybe_patch_ingest(f):
+                        ingest(f, self.bus.log.emit, self.ask_password_ui)
+                except Exception as e:  # 1件の失敗で止めない
+                    self.bus.log.emit(f"失敗: {f.name}: {e}")
+            self.bus.refresh.emit()
+        threading.Thread(target=work, daemon=True).start()
+
+
+def main() -> int:
+    if len(sys.argv) > 2 and sys.argv[1] == "--ingest":  # 動作確認用: 画面なしで取り込む
+        ingest(Path(sys.argv[2]), print)
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--find-covers":
+        print(f"{find_covers(print)} 件見つかりました")
+        return 0
+    if len(sys.argv) > 3 and sys.argv[1] == "--patch-plan":  # 予行: 何も変えずに、当てた場合の一覧だけを出す
+        it = next((i for i in scan_library() if sys.argv[2] in (i["key"], i["rj"])), None)
+        if not it:
+            print("作品が見つかりません")
+            return 1
+        src = Path(sys.argv[3])
+        plan = core.plan_patch(it["dir"], src)
+        print(f'対象: {it["title"]}\nパッチ: {src}\n{plan["note"]}\n上書き {plan["overwrite"]} 件 / 新規 {plan["new"]} 件')
+        for i in plan["items"]:
+            print(("上書き " if i["exists"] else "新規   ") + f'{i["dest"]}  ({core.human(i["size"])})')
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--leftovers":  # 予行: ボトルの残りを数えるだけ
+        for x in core.bottle_leftovers(BOTTLE, HOME, core.own_pid_chain()):
+            print(x)
+        return 0
+    app = QApplication(sys.argv)
+    win = Shelf()
+    win.showMaximized()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

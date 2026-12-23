@@ -1,0 +1,12 @@
+{
+  "games_dir": "~/Games/Game",
+  "inbox_dir": "~/Games/inbox",
+  "data_dir": "~/.local/share/dl-shelf",
+  "bottle": "Games",
+  "bottles_dir": "",
+  "backups_dir": "",
+  "saves_dir": "",
+  "rtp_dir": "",
+  "auto_update_check": false,
+  "hide_qtwebengine_ua": false
+}

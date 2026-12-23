@@ -1,0 +1,67 @@
+# DL Shelf
+
+[English](README.en.md)
+
+**DLsite 向けの非公式ツール**です。DLsite で買った作品のダウンロード・展開・整理・起動を、1つのアプリにまとめます。
+Linux で、Flatpak 版の [Bottles](https://usebottles.com/)（Wine）を使って Windows 向けの作品を遊ぶ人向けです。
+
+> ## 必ずお読みください
+> - **DLsite やその運営会社とは無関係の、個人が作った非公式ツールです。** DLsite の公式サービスではありません。
+> - **サポートはありません。** Issues は閉じています。質問や不具合の対応は約束できません。
+> - **自己責任でお使いください。** 作品のファイル、セーブ、Wine のボトルを書き換えます。使う前に、大事なデータのバックアップを取ってください。ライセンス（MIT）のとおり、無保証です。
+> - DLsite の利用規約は、利用者が自分で確認してください。このツールは、ダウンロードのボタンを自動では押しません（押すのは利用者です）。作品の再配布や共有のための機能はありません。
+> - 作品やパッチのファイルは、このリポジトリに含まれていません。
+
+## できること
+
+- アプリ内のブラウザで DLsite にログインして、買った作品をダウンロード（ログイン情報はこのアプリ専用の場所に残ります）
+- ダウンロードしたアーカイブ（zip・rar・7z、分割、パスワード付き）を展開して、`サークル名/作品名/` に整理
+- 表紙つきのライブラリ。右クリックから、起動・フォルダを開く・DLsite のページを開く
+- Bottles のボトルで exe を起動。作品ごとに、Wine の版（ランナー）・exe・ロケール・起動オプションを指定
+- パッチの適用と取り消し（適用前の退避つき）、セーブのバックアップと復元
+- 更新の確認（手動。自動にもできます。初期設定はオフ）
+- 日本語フォントの設定、残った Wine プロセスの片づけ、RPG ツクールの RTP（公式配布元から）
+
+## 必要な環境
+
+- Linux（KDE で動かしています。ほかのデスクトップでは未確認です）
+- Python 3.11 以上
+- `pip install -r requirements.txt`（PyQt6、PyQt6-WebEngine）
+- `7z`（p7zip-full など）
+- Flatpak 版の Bottles（`com.usebottles.bottles`）と、その中に作ったボトル（既定の名前は `Games`）
+- フォルダを開くために `dolphin` か `xdg-open`
+
+新しい Wine の版のダウンロードや、パッケージの追加は、このツールではしません。使う版は、Bottles の中に入っているものから選びます。
+
+## 起動
+
+    ./run.sh
+
+## 設定
+
+パスやボトル名は、`~/.config/dl-shelf/config.json` で変えられます（`config.example.json` を参照）。
+環境変数 `DLSHELF_GAMES` `DLSHELF_INBOX` `DLSHELF_DATA` `DLSHELF_BOTTLE` `DLSHELF_BOTTLES_DIR` `DLSHELF_BACKUPS` `DLSHELF_SAVES` `DLSHELF_RTP` で上書きもできます（優先順位: 環境変数 > 設定ファイル > 既定値）。
+
+| 項目 | 既定値 |
+|---|---|
+| `games_dir` | `~/Games/Game`（`サークル名/作品名/` の下に置かれます） |
+| `inbox_dir` | `~/Games/inbox`（取り込み前の置き場） |
+| `data_dir` | `~/.local/share/dl-shelf`（ライブラリ・表紙・ブラウザのログイン情報） |
+| `bottle` | `Games`（Bottles のボトル名） |
+| `bottles_dir` | 空（Bottles 自身の設定から自動で読みます） |
+| `auto_update_check` | `false`（起動時の更新確認。メニューからも切り替えられます） |
+| `hide_qtwebengine_ua` | `false`（`true` にすると、アプリ内ブラウザの User-Agent から `QtWebEngine` の文字を外します。ログインやダウンロードがうまくいかないときだけ試してください） |
+
+## 注意点
+
+- ボトルのランナー（Wine の版）は、起動のたびに、その作品の指定（無ければ既定）へ揃えます。ボトルは1つなので、揃えるとボトル全体の設定が変わります。ボトルの Wine が動いている間は、切り替えを断ります。
+- アプリ内ブラウザの名乗り（User-Agent）は、QtWebEngine の標準のままです。サイト側の変更で、ログインやダウンロードが動かなくなることがあります。そのときは、設定 `hide_qtwebengine_ua` を試せますが、効く保証はありません。
+
+## テスト
+
+    python3 tests/test_runner.py
+    python3 tests/test_config.py
+
+## ライセンス
+
+MIT（`LICENSE`）。
