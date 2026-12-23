@@ -36,6 +36,12 @@ Right-click a work → "起動設定" (launch settings) to pick the Wine version
 
 ## Quick start (AppImage)
 
+**One-line install** (downloads the AppImage, verifies its SHA-256, makes it executable and adds it to your app menu; no admin rights needed; Flatpak and Bottles must be installed first, see step 1 below):
+
+    curl -fsSL https://raw.githubusercontent.com/hayatamasan-netizen/dl-shelf/main/install.sh | sh
+
+The script is [install.sh](install.sh) (short enough to read first). To install by hand, follow the steps:
+
 1. **Install Flatpak and Bottles.** Set up Flatpak following <https://flatpak.org/setup/>, then run `flatpak install flathub com.usebottles.bottles`. Start Bottles once and finish its first-run setup.
 2. **Download the AppImage.** Get `DL_Shelf-<version>-x86_64.AppImage` from the Releases page and make it executable (`chmod +x DL_Shelf-*.AppImage`, or "Allow executing" in the file properties).
 3. **Double-click to start.** On the first start you pick the folder for your works with a folder chooser. It then shows a checklist and, if the bottle does not exist yet, offers to create it (no config file needed).
@@ -57,7 +63,7 @@ If it does not work, see "Notes" and "About the AppImage" below.
 
 First, use the menu item "診断情報をコピー…" (copy diagnostics). It copies your OS, Bottles and Wine versions and the tail of the log, with work titles, product codes, your user name and home paths masked (read it before pasting). Paste it into an AI assistant such as ChatGPT or Claude and ask for help with "DL Shelf". There is no support, but this is the quickest route.
 
-- **Text shows as squares (□)** — no Japanese font. Install one (e.g. Noto Sans CJK), then use menu "ボトル" → "日本語フォントを設定…".
+- **Text shows as squares (□)** — no Japanese font. The AppImage bundles Noto Sans JP and installs it when it creates the bottle (re-install via menu "ボトル" → "日本語フォントを設定…"). When running from source, install e.g. Noto Sans CJK first, then use the same menu item. Note: some games bring their own fonts, and symbols missing from them (e.g. ⚙) can show as "a box with hex digits" (seen in a Godot game; not fixed by Wine settings).
 - **"Launched" is shown but nothing happens** — Flatpak Bottles can only read folders it has been allowed to. If your library folder isn't allowed, launching fails silently. The first-run guide, and a failed launch, will offer to add the permission (same as `flatpak override --user --filesystem=<parent of your library> com.usebottles.bottles`); you can also run that yourself. The output of the latest launch is kept in `~/.local/share/dl-shelf/last-launch.log` (and included in the diagnostics).
 - **A game won't start or exits immediately** — right-click the work → "起動設定" and try another Wine version (runner). Use "ゲームを終了" to clean up leftover Wine, then launch again. For garbled text, try another "ロケール" in the same dialog.
 - **"Runtime missing" (RPG Maker works etc.)** — menu "ボトル" (or right-click a work) → "RPGツクールのRTPを入れる…". It downloads from the official source.
@@ -127,7 +133,7 @@ Environment variables `DLSHELF_GAMES`, `DLSHELF_INBOX`, `DLSHELF_DATA`, `DLSHELF
 - Python, PyQt6 (including the web engine) and 7z are bundled. **Bottles is not bundled**; install the Flatpak version separately.
 - The file is around 200 MB, for x86_64 Linux with glibc 2.34 or newer (roughly Ubuntu 22.04 / Debian 12 / Fedora 36 or later).
 - If it does not start, `libfuse2` may be missing. `./DL_Shelf-*.AppImage --appimage-extract-and-run` runs it without FUSE.
-- On systems that restrict user namespaces (e.g. Ubuntu 24.04) it stops with a message that the sandbox is unavailable. Either relax the restriction (`sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`) or start with the environment variable `DLSHELF_NO_SANDBOX=1`. The latter weakens the built-in browser's safety net; use it at your own risk.
+- On systems that restrict user namespaces (e.g. Ubuntu 24.04) it explains why and lets you choose: (1) relax the restriction **until the next reboot** with your admin password (`kernel.apparmor_restrict_unprivileged_userns=0`), or (2) start once without the sandbox (at your own risk; it weakens the built-in browser's safety net). Without a display it prints the same information and exits (manually: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, or set `DLSHELF_NO_SANDBOX=1`).
 - Release builds are made by GitHub Actions from tags (`.github/workflows/release.yml`; the steps are in `packaging/appimage/build.sh`). Component versions and hashes are pinned.
 
 

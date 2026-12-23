@@ -5,26 +5,53 @@ export PATH="$HERE/usr/bin:$PATH"          # 同梱の 7z を見つけさせる
 export PYTHONNOUSERSITE=1                  # 利用者の Python のパッケージを混ぜない
 export QTWEBENGINE_CHROMIUM_FLAGS="--disable-features=OverlayScrollbar ${QTWEBENGINE_CHROMIUM_FLAGS:-}"
 
-# Web 部品（Chromium）の安全装置にはユーザー名前空間が要る。使えない環境では、黙って弱めずに、理由を伝えて終わる。
+# Web 部品（Chromium）の安全装置にはユーザー名前空間が要る。使えない環境（Ubuntu 24.04 など）では、黙って弱めない。
+# 理由を伝えて、本人が選ぶ: (1) 管理者の許可で、制限を一時的に緩める（再起動で元に戻る） (2) 今回だけ安全装置なしで起動する（自己責任）
+ask() {  # ask "本文"  → 0=はい 1=いいえ 2=画面に出せない
+  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 2
+  if command -v kdialog >/dev/null 2>&1; then kdialog --title "DL Shelf" --yesno "$1" 2>/dev/null; return $?
+  elif command -v zenity >/dev/null 2>&1; then zenity --question --no-markup --title="DL Shelf" --text="$1" 2>/dev/null; return $?
+  fi
+  return 2
+}
+userns_ok() { command -v unshare >/dev/null 2>&1 && unshare --user --map-root-user --mount --pid --fork true >/dev/null 2>&1; }
+
 case "${1:-}" in
   --selftest|--ingest|--find-covers|--patch-plan|--leftovers) ;;
   *)
-    if [ "${DLSHELF_NO_SANDBOX:-}" != 1 ] && command -v unshare >/dev/null 2>&1 \
-       && ! unshare --user --map-root-user --mount --pid --fork true >/dev/null 2>&1; then
+    if [ "${DLSHELF_NO_SANDBOX:-}" != 1 ] && command -v unshare >/dev/null 2>&1 && ! userns_ok; then
       MSG="このシステムでは、アプリ内ブラウザの安全装置（サンドボックス）が使えません（ユーザー名前空間が制限されています。Ubuntu 24.04 などで起こります）。
 
 対処のどちらか:
-1. 制限を緩める: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
-2. 安全装置を切って起動する（自己責任）: DLSHELF_NO_SANDBOX=1 を付けて、もう一度起動する
+1. 制限を一時的に緩める（管理者のパスワードが要ります。再起動すると元に戻ります）
+2. 今回だけ、安全装置なしで起動する（自己責任）
 
-The browser sandbox is unavailable (user namespaces are restricted). Relax the restriction, or start with DLSHELF_NO_SANDBOX=1 at your own risk."
+The browser sandbox is unavailable (user namespaces are restricted). You can relax the restriction until the next reboot (needs your admin password), or start once without the sandbox at your own risk."
       echo "$MSG" >&2
-      if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-        if command -v kdialog >/dev/null 2>&1; then kdialog --error "$MSG" --title "DL Shelf" 2>/dev/null
-        elif command -v zenity >/dev/null 2>&1; then zenity --error --no-markup --title="DL Shelf" --text="$MSG" 2>/dev/null
-        fi
+      ask "$MSG
+
+1 を試しますか？（「いいえ」で 2 を選べます）
+Relax the restriction now? (No = choose the other option)"
+      rc=$?
+      if [ "$rc" = 2 ]; then
+        echo "対処: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 （再起動で戻る）／ DLSHELF_NO_SANDBOX=1 を付けて起動（自己責任）" >&2
+        exit 1
       fi
-      exit 1
+      if [ "$rc" = 0 ]; then
+        SYSCTL="$(command -v sysctl 2>/dev/null || true)"; [ -x "$SYSCTL" ] || SYSCTL=/usr/sbin/sysctl
+        if command -v pkexec >/dev/null 2>&1; then
+          pkexec "$SYSCTL" -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+        fi
+        if ! userns_ok; then
+          ask "制限を緩められませんでした。今回だけ、安全装置なしで起動しますか？（自己責任）
+Could not relax it. Start once without the sandbox? (at your own risk)" || exit 1
+          export DLSHELF_NO_SANDBOX=1
+        fi
+      else
+        ask "今回だけ、安全装置（サンドボックス）なしで起動しますか？（自己責任。アプリ内ブラウザの守りが弱くなります）
+Start once without the sandbox? (at your own risk)" || exit 1
+        export DLSHELF_NO_SANDBOX=1
+      fi
     fi
     ;;
 esac

@@ -140,5 +140,16 @@ finally:
     _os.rename = real_rename
 chk("move: cross-device copy path", (new / "Game2/サークル/作品/b.exe").read_bytes() == b"y" * 50 and not (old / "Game").exists())
 
+# --- 同梱の日本語フォント
+ad = Path(tempfile.mkdtemp()); bd = Path(tempfile.mkdtemp())
+chk("bundled_font none when absent", c.bundled_font(ad) is None)
+(ad / "fonts").mkdir(); (ad / "fonts" / c.BUNDLED_FONT_FILE).write_bytes(b"\0\1\0\0font")
+bf = c.bundled_font(ad)
+chk("bundled_font found", bf is not None and bf.name == c.BUNDLED_FONT_FILE)
+chk("install_bundled_font copies into drive_c/windows/Fonts", c.install_bundled_font(bd, bf, lambda m: None) and (bd / "drive_c/windows/Fonts" / c.BUNDLED_FONT_FILE).read_bytes() == bf.read_bytes())
+reg = "[Software\\\\Wine\\\\Fonts\\\\Replacements] 1\n#time=1\n" + "".join(f'"{n}"="Noto Sans JP"\n' for n in c.FONT_NAMES) + "\n[Other]\n"
+(bd / "user.reg").write_text(reg)
+chk("font_status honours the family", c.font_status(bd, "Noto Sans JP") and not c.font_status(bd))
+
 print("FAILED:", fails) if fails else print("ALL PASSED")
 sys.exit(1 if fails else 0)

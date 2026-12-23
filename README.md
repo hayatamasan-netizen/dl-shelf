@@ -34,9 +34,15 @@ Linux で、Flatpak 版の [Bottles](https://usebottles.com/)（Wine）を使っ
 
 ## 最短手順（AppImage で使う）
 
+**コマンド1行で入れる**（AppImage を落として、SHA-256 を確かめ、実行許可をつけて、アプリのメニューに登録します。管理者権限は使いません。先に Flatpak と Bottles が要ります。下の手順 1）:
+
+    curl -fsSL https://raw.githubusercontent.com/hayatamasan-netizen/dl-shelf/main/install.sh | sh
+
+中身は [install.sh](install.sh) です（短いので、実行前に読めます）。手で入れる場合は、次の手順です。
+
 1. **Flatpak と Bottles を入れる。** Flatpak は <https://flatpak.org/setup/> の手順で入れます。そのあと `flatpak install flathub com.usebottles.bottles` で Bottles を入れて、Bottles を一度起動し、最初の設定を終えます。
 2. **AppImage をダウンロードする。** Releases ページの `DL_Shelf-<版>-x86_64.AppImage` を落として、実行できるようにします（`chmod +x DL_Shelf-*.AppImage`、またはファイルのプロパティで「実行を許可」）。
-3. **ダブルクリックで起動する。** 最初の起動で、作品を置くフォルダをフォルダ選択で決めます。必要なものの確認が出て、ボトルが無ければ作るか聞かれます（設定ファイルは書かなくて大丈夫です）。
+3. **ダブルクリックで起動する。** 最初の起動で、作品を置くフォルダをフォルダ選択で決めます。必要なものの確認が出て、ボトルが無ければ作るか聞かれます。ボトルを作ると、同梱の日本語フォント（Noto Sans JP）も自動で入ります（設定ファイルは書かなくて大丈夫です）。
 4. **DLsite にログインして、買った作品をダウンロードする。** 「DLsite」タブでログインします。ダウンロードしたものは「取り込み」を通って、ライブラリに並びます。
 5. **ライブラリで作品を選んで「起動」を押す。**
 
@@ -55,7 +61,7 @@ Linux で、Flatpak 版の [Bottles](https://usebottles.com/)（Wine）を使っ
 
 先に、メニューの「診断情報をコピー…」を押してください。OS・Bottles・Wine の版・ログの末尾が、作品名・作品コード・ユーザー名・ホームのパスを伏せた形でコピーされます（貼る前に目を通してください）。ChatGPT や Claude などの AI に貼って、「DL Shelf で困っています」と聞くと、原因を探す助けになります。サポートはありませんが、これが一番早い手です。
 
-- **文字が四角（□）になる** — 日本語のフォントが無い状態です。Noto Sans CJK などの日本語フォントを入れてから、メニューの「ボトル」→「日本語フォントを設定…」を使ってください。
+- **文字が四角（□）になる** — 日本語のフォントが無い状態です。AppImage で入れていれば、同梱の Noto Sans JP が入ります（メニューの「ボトル」→「日本語フォントを設定…」で入れ直せます）。ソースから動かす場合は、Noto Sans CJK などを入れてから同じメニューを使ってください。なお、ゲームが自前のフォントを持っていて、そこに無い記号（⚙ など）だけが「四角の中に16進の数字」になる例があります（Godot 製のゲームで確認。Wine 側の設定では直せていません）。
 - **「起動しました」と出るのに何も起きない** — Flatpak 版の Bottles は、許可されたフォルダしか読めません。作品の置き場が許可されていないと、起動が黙って失敗します。初回の案内と、起動に失敗したときに、許可を追加するか聞きます（`flatpak override --user --filesystem=<置き場の親フォルダ> com.usebottles.bottles` と同じです）。手で行っても同じです。直近の起動の出力は `~/.local/share/dl-shelf/last-launch.log` に残ります（診断情報にも入ります）。
 - **起動しない・すぐ終わる** — 作品の右クリック →「起動設定」で、Wine の版（ランナー）を変えて試します。「ゲームを終了」で残った Wine を片づけてから、もう一度起動してください。文字化けする作品は、起動設定の「ロケール」を変えてみます。
 - **「ランタイムが無い」と出る（RPG ツクールの作品など）** — メニューの「ボトル」（または作品の右クリック）→「RPGツクールのRTPを入れる…」から入れます（公式の配布元から落とします）。
@@ -125,7 +131,7 @@ Linux で、Flatpak 版の [Bottles](https://usebottles.com/)（Wine）を使っ
 - Python、PyQt6（Web 部品を含む）、7z は AppImage の中に入っています。**Bottles だけは入っていません**（Flatpak 版を別に入れてください）。
 - ファイルは 200MB 前後です。x86_64 の Linux 用で、glibc 2.34 以上（Ubuntu 22.04 / Debian 12 / Fedora 36 以降が目安）が必要です。
 - 起動しないときは、`libfuse2` が無い可能性があります。`./DL_Shelf-*.AppImage --appimage-extract-and-run` で、FUSE なしで起動できます。
-- Ubuntu 24.04 など、ユーザー名前空間を制限している環境では、「安全装置（サンドボックス）が使えない」というメッセージを出して終了します。制限を緩める方法（`sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`）か、環境変数 `DLSHELF_NO_SANDBOX=1` をつけて起動する方法があります。後者は、アプリ内ブラウザの安全装置が弱くなるので、自己責任で使ってください。
+- Ubuntu 24.04 など、ユーザー名前空間を制限している環境では、起動時に理由を伝えて、選んでもらいます。(1) 管理者のパスワードで、制限を**一時的に**緩める（`kernel.apparmor_restrict_unprivileged_userns=0`。再起動すると元に戻ります）。(2) 今回だけ、安全装置なしで起動する（自己責任。アプリ内ブラウザの守りが弱くなります）。画面を出せない環境では、同じ内容を端末に出して終了します（手で行うなら `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`、または環境変数 `DLSHELF_NO_SANDBOX=1`）。
 - 配布物は、GitHub Actions がタグから自動で作ります（`.github/workflows/release.yml`、手順は `packaging/appimage/build.sh`）。部品の版とハッシュは固定してあります。
 
 

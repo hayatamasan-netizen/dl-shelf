@@ -852,29 +852,54 @@ FONT_NAMES = ("MS UI Gothic", "MS Gothic", "MS PGothic", "MS Mincho", "MS PMinch
 FONT_TO = "Noto Sans CJK JP"
 
 
-def font_status(bottle_dir: Path) -> bool:
+BUNDLED_FONT_FILE = "NotoSansJP-VF.ttf"
+BUNDLED_FONT_FAMILY = "Noto Sans JP"
+
+
+def bundled_font(app_dir: Path) -> Path | None:
+    """AppImage に同梱している日本語フォント（Noto Sans JP、SIL OFL）。ソースから動かしているときは無い。"""
+    p = app_dir / "fonts" / BUNDLED_FONT_FILE
+    return p if p.is_file() else None
+
+
+def install_bundled_font(bottle_dir: Path, font_file: Path, log=print) -> bool:
+    """同梱フォントをボトルの C:\\windows\\Fonts へ置く（Wine は起動時にここを読む）。ゲームの実行中でなければ安全。"""
+    try:
+        dest = bottle_dir / "drive_c" / "windows" / "Fonts"
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(font_file, dest / font_file.name)
+    except OSError as e:
+        log(f"フォントを置けませんでした: {e}")
+        return False
+    log(f"日本語フォント（{BUNDLED_FONT_FAMILY}）をボトルに入れました")
+    return True
+
+
+def font_status(bottle_dir: Path, family: str | None = None) -> bool:
+    family = family or FONT_TO
     try:
         txt = (bottle_dir / "user.reg").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
     m = re.search(r"\[Software\\\\Wine\\\\Fonts\\\\Replacements\][^\n]*\n(.*?)(?:\n\[|\Z)", txt, re.S)
-    return bool(m) and all(f'"{n}"="{FONT_TO}"' in m.group(1) for n in FONT_NAMES if n != "MS Shell Dlg")
+    return bool(m) and all(f'"{n}"="{family}"' in m.group(1) for n in FONT_NAMES if n != "MS Shell Dlg")
 
 
-def apply_fonts(bottle: str, bottle_dir: Path, log) -> bool:
+def apply_fonts(bottle: str, bottle_dir: Path, log, family: str | None = None) -> bool:
     """ボトルに日本語フォントの代替を入れる。user.reg / system.reg を先に控える。"""
+    family = family or FONT_TO
     stamp = now_stamp()
     for f in ("user.reg", "system.reg"):
         shutil.copy2(bottle_dir / f, bottle_dir / f"{f}.bak-{stamp}")
     log(f"レジストリを控えました（*.bak-{stamp}）")
     for name in FONT_NAMES:
         r = subprocess.run(["flatpak", "run", "--command=bottles-cli", "com.usebottles.bottles", "reg", "add",
-                            "-b", bottle, "-k", FONT_KEY, "-v", name, "-d", FONT_TO, "-t", "REG_SZ"],
+                            "-b", bottle, "-k", FONT_KEY, "-v", name, "-d", family, "-t", "REG_SZ"],
                            capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
         if r.returncode != 0:
             log(f"{name} の設定に失敗: " + (r.stderr or r.stdout)[-200:])
             return False
-    ok = font_status(bottle_dir)
+    ok = font_status(bottle_dir, family)
     log("日本語フォントの代替を設定しました" if ok else "設定後の確認で反映が見えませんでした")
     return ok
 

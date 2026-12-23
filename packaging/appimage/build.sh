@@ -15,6 +15,11 @@ PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/2
 PY_SHA="bcf13b51a5db1de95ae4e72498c0d46f14dd79a7fee55b58cb7f4166687b9093"
 SZ_URL="https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz"
 SZ_SHA="2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e"
+FONT_COMMIT="f8d157532fbfaeda587e826d4cd5b21a49186f7c"   # notofonts/noto-cjk（SIL OFL 1.1）
+FONT_URL="https://raw.githubusercontent.com/notofonts/noto-cjk/$FONT_COMMIT/Sans/Variable/TTF/Subset/NotoSansJP-VF.ttf"
+FONT_SHA="f4b373b226668ee33a6e54b02823dcd2d1209f17159f777421ae8c2275160369"
+OFL_URL="https://raw.githubusercontent.com/notofonts/noto-cjk/$FONT_COMMIT/Sans/LICENSE"
+OFL_SHA="6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
 TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
 TOOL_SHA="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 
@@ -30,6 +35,8 @@ mkdir -p "$WORK/dl" "$WORK/7z" "$APPDIR/usr/bin" "$APPDIR/usr/share/dl-shelf" "$
 echo "== 部品を取得（ハッシュ検証つき）"
 fetch "$PY_URL"   "$PY_SHA"   "$WORK/dl/python.tar.gz"
 fetch "$SZ_URL"   "$SZ_SHA"   "$WORK/dl/7z.tar.xz"
+fetch "$FONT_URL" "$FONT_SHA" "$WORK/dl/NotoSansJP-VF.ttf"
+fetch "$OFL_URL"  "$OFL_SHA"  "$WORK/dl/NotoSansJP-OFL.txt"
 fetch "$TOOL_URL" "$TOOL_SHA" "$WORK/dl/appimagetool"
 chmod +x "$WORK/dl/appimagetool"
 
@@ -44,6 +51,11 @@ echo "== 7-Zip"
 tar -xJf "$WORK/dl/7z.tar.xz" -C "$WORK/7z" 7zz
 install -m 755 "$WORK/7z/7zz" "$APPDIR/usr/bin/7zz"
 ln -s 7zz "$APPDIR/usr/bin/7z"
+
+echo "== 日本語フォント（Noto Sans JP。ボトル作成時に自動で入れる）"
+mkdir -p "$APPDIR/usr/share/dl-shelf/fonts"
+install -m 644 "$WORK/dl/NotoSansJP-VF.ttf" "$APPDIR/usr/share/dl-shelf/fonts/NotoSansJP-VF.ttf"
+install -m 644 "$WORK/dl/NotoSansJP-OFL.txt" "$APPDIR/usr/share/dl-shelf/fonts/OFL.txt"
 
 echo "== アプリ本体"
 install -m 644 "$ROOT/shelf.py" "$ROOT/shelf_core.py" "$APPDIR/usr/share/dl-shelf/"

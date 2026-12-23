@@ -1556,13 +1556,21 @@ class Shelf(QMainWindow):
         if running_games() or core.bottle_leftovers(BOTTLE, HOME, core.own_pid_chain()):
             self.say("ゲームや Wine が動いている間は設定できません。『残りのWineを片づける』のあとにもう一度どうぞ")
             return
-        if core.font_status(BOTTLE_DIR):
+        bundled = core.bundled_font(APP_DIR)
+        family = core.BUNDLED_FONT_FAMILY if bundled else core.FONT_TO
+        if core.font_status(BOTTLE_DIR, family):
             self.say("日本語フォントの代替は、すでに設定されています")
             return
-        if QMessageBox.question(self, "日本語フォント", f"ボトル {BOTTLE} に、日本語フォントの代替（{core.FONT_TO}）を設定します。\n"
-                                "設定の前に、レジストリを控えます。続けますか？") != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, "日本語フォント", f"ボトル {BOTTLE} に、日本語フォントの代替（{family}）を設定します。\n"
+                                + ("このアプリに同梱のフォント（Noto Sans JP、SIL OFL）をボトルに置きます。\n" if bundled else "")
+                                + "設定の前に、レジストリを控えます。続けますか？") != QMessageBox.StandardButton.Yes:
             return
-        threading.Thread(target=lambda: core.apply_fonts(BOTTLE, BOTTLE_DIR, self.bus.log.emit), daemon=True).start()
+
+        def work():
+            if bundled:
+                core.install_bundled_font(BOTTLE_DIR, bundled, self.bus.log.emit)
+            core.apply_fonts(BOTTLE, BOTTLE_DIR, self.bus.log.emit, family)
+        threading.Thread(target=work, daemon=True).start()
 
     # --- RPGツクールの RTP（公式配布のものだけ） ---
     def rtp_ui(self, it: dict | None = None) -> None:
@@ -1852,6 +1860,10 @@ def first_run_setup(force: bool = False) -> bool:
             time.sleep(0.05)
         dlg.close()
         ok, msg = box["r"]
+        if ok and core.bundled_font(APP_DIR):  # 作ったばかりのボトルへ、同梱の日本語フォントを入れて、代替を設定する（文字が四角にならないように）
+            core.install_bundled_font(BOTTLE_DIR, core.bundled_font(APP_DIR), print)
+            if core.apply_fonts(BOTTLE, BOTTLE_DIR, print, core.BUNDLED_FONT_FAMILY):
+                msg += "\n日本語フォントも設定しました。"
         QMessageBox.information(None, "ボトル", msg)
     if bottles_ok:
         offer_flatpak_access(None)
