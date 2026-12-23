@@ -615,6 +615,61 @@ def grant_access(path: Path) -> tuple:
     return (True, "許可を追加しました") if r.returncode == 0 else (False, "許可を追加できませんでした: " + (r.stderr or r.stdout).strip()[-300:])
 
 
+def library_move_plan(items: list, new_root: Path) -> dict:
+    """置き場の引っ越しの計画。items は [(今のフォルダ, 新しい置き場での名前), ...]（今ある物だけ）。
+    {"moves": [(元, 先)], "problems": [理由]}。先に何かあるとき・自分の中へ入れるとき・同じ場所のときは problems に入れる（何も動かさない）。"""
+    moves, problems = [], []
+    new_root = Path(new_root)
+    for src, name in items:
+        src = Path(src)
+        if not src.exists():
+            continue
+        dst = new_root / name
+        if src.resolve() == dst.resolve():
+            continue
+        if dst.exists() and any(dst.iterdir()):
+            problems.append(f"移し先に、すでに中身のあるフォルダがあります: {dst}")
+        elif str(dst.resolve()).startswith(str(src.resolve()) + os.sep):
+            problems.append(f"移し先が、移すフォルダの中になっています: {dst}")
+        else:
+            moves.append((src, dst))
+    return {"moves": moves, "problems": problems}
+
+
+def _tree_stats(p: Path) -> tuple:
+    n = size = 0
+    for r, _d, files in os.walk(p):
+        for f in files:
+            n += 1
+            try:
+                size += (Path(r) / f).lstat().st_size
+            except OSError:
+                pass
+    return n, size
+
+
+def move_library(moves: list, log=print) -> None:
+    """計画どおりに移す。同じドライブなら名前の付け替えだけ。別のドライブなら、コピー→件数と容量を確かめる→元を消す。
+    途中で失敗したら例外（元は消していない）。"""
+    for src, dst in moves:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            dst.rmdir()  # 中身が空のときだけ（計画で確認済み）
+        try:
+            os.rename(src, dst)
+            log(f"移しました: {src} → {dst}")
+            continue
+        except OSError:
+            pass
+        log(f"別のドライブへコピーします（時間がかかります）: {src}")
+        shutil.copytree(src, dst, symlinks=True)
+        if _tree_stats(src) != _tree_stats(dst):
+            shutil.rmtree(dst, ignore_errors=True)
+            raise OSError(f"コピーの件数か容量が合いませんでした。元は消していません: {src}")
+        shutil.rmtree(src)
+        log(f"移しました: {src} → {dst}")
+
+
 def set_bottles_dir_override(p: Path | None) -> None:
     global _BOTTLES_OVERRIDE
     _BOTTLES_OVERRIDE = p

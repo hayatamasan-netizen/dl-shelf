@@ -109,5 +109,36 @@ finally:
 chk("grant cmd is a user-level, single-path override", c.grant_access_cmd(Path("/x/Games")) == ["flatpak", "override", "--user", "--filesystem=/x/Games", c.BOTTLES_APP])
 chk("access_dir: parent of games, never the whole home", c.access_dir(Path("/h/u/Games/Game"), Path("/h/u")) == Path("/h/u/Games") and c.access_dir(Path("/h/u/Game"), Path("/h/u")) == Path("/h/u/Game"))
 
+# --- 置き場の引っ越し
+import shutil
+r0 = Path(tempfile.mkdtemp()); old = r0 / "old"; new = r0 / "new"
+(old / "Game/サークル/作品").mkdir(parents=True); (old / "Game/サークル/作品/a.exe").write_bytes(b"x" * 1000)
+(old / "inbox").mkdir(); (old / "save-backups").mkdir(); (old / "save-backups/s.tar").write_bytes(b"s")
+items = [(old / "Game", "Game"), (old / "inbox", "inbox"), (old / "patch-backups", "patch-backups"), (old / "save-backups", "save-backups")]
+plan = c.library_move_plan(items, new)
+chk("plan skips missing dirs, no problems", len(plan["moves"]) == 3 and not plan["problems"])
+(new / "Game").mkdir(parents=True); (new / "Game/x").write_text("1")
+chk("plan refuses non-empty destination", c.library_move_plan(items, new)["problems"] != [])
+shutil.rmtree(new / "Game"); (new / "Game").mkdir()   # 空のフォルダなら可
+plan = c.library_move_plan(items, new)
+chk("plan allows empty destination", not plan["problems"])
+chk("plan refuses moving into itself", c.library_move_plan([(old / "Game", "Game")], old / "Game/sub")["problems"] != [])
+chk("plan: same place is a no-op", c.library_move_plan([(old / "Game", "Game")], old)["moves"] == [])
+msgs = []
+c.move_library(plan["moves"], msgs.append)
+chk("move: files arrive, sources gone", (new / "Game/サークル/作品/a.exe").read_bytes() == b"x" * 1000 and (new / "save-backups/s.tar").exists() and not (old / "Game").exists())
+# 別ドライブ相当（rename が失敗する）: コピー→検証→元を消す
+import os as _os
+real_rename = _os.rename
+(old / "Game/サークル/作品").mkdir(parents=True, exist_ok=True); (old / "Game/サークル/作品/b.exe").write_bytes(b"y" * 50)
+def bad_rename(a, b): raise OSError(18, "cross-device")
+_os.rename = bad_rename
+try:
+    p2 = c.library_move_plan([(old / "Game", "Game2")], new)
+    c.move_library(p2["moves"], msgs.append)
+finally:
+    _os.rename = real_rename
+chk("move: cross-device copy path", (new / "Game2/サークル/作品/b.exe").read_bytes() == b"y" * 50 and not (old / "Game").exists())
+
 print("FAILED:", fails) if fails else print("ALL PASSED")
 sys.exit(1 if fails else 0)

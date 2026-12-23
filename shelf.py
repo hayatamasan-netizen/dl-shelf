@@ -587,6 +587,7 @@ class Shelf(QMainWindow):
         tool.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         tmenu = QMenu(tool)
         tmenu.addAction("日本語フォントを設定（ダイアログの四角文字対策）", self.fonts_ui)
+        tmenu.addAction("作品の置き場を変える…（今ある作品を移せます）", self.change_library_ui)
         tmenu.addAction("初期設定をやり直す…（作品の置き場・必要なものの確認）", self.redo_setup_ui)
         tmenu.addAction("診断情報をコピー…（困ったときに AI などへ貼る用）", self.diagnostics_ui)
         tmenu.addAction("既定のWineの版を選ぶ…", self.default_runner_ui)
@@ -845,6 +846,74 @@ class Shelf(QMainWindow):
         bb.rejected.connect(dlg.reject)
         lay.addWidget(bb)
         dlg.exec()
+
+    def change_library_ui(self) -> None:
+        """作品の置き場を、画面から変える。今ある作品を新しい場所へ移すかも聞く。"""
+        if running_games():
+            QMessageBox.information(self, "作品の置き場", "ゲームが動いている間は変えられません。終了してからもう一度どうぞ。")
+            return
+        if os.environ.get("DLSHELF_GAMES") or os.environ.get("DLSHELF_INBOX"):
+            QMessageBox.information(self, "作品の置き場", "環境変数 DLSHELF_GAMES / DLSHELF_INBOX が指定されているので、画面からは変えられません。")
+            return
+        d = QFileDialog.getExistingDirectory(self, "新しい置き場にするフォルダを選んでください（その中に Game と inbox を作ります）", str(GAMES.parent))
+        if not d:
+            return
+        new_root = Path(d)
+        # 移す対象: 作品・取り込み前。退避・RTP は、場所を個別に決めていなければ、一緒に動く（置き場の親の下にあるため）
+        items = [(GAMES, "Game"), (INBOX, "inbox")]
+        for key, env, cur, name in (("backups_dir", "DLSHELF_BACKUPS", PATCH_BACKUPS, "patch-backups"), ("saves_dir", "DLSHELF_SAVES", SAVE_BACKUPS, "save-backups"),
+                                    ("rtp_dir", "DLSHELF_RTP", RTP_DIR, "rtp")):
+            if not (CFG.get(key) or os.environ.get(env)):
+                items.append((cur, name))
+        plan = core.library_move_plan(items, new_root)
+        if plan["problems"]:
+            QMessageBox.warning(self, "作品の置き場", "この場所には移せません。\n\n" + "\n".join(plan["problems"]))
+            return
+        if not plan["moves"]:
+            core.apply_setup(HOME, new_root)
+            configure()
+            self.reload_library()
+            self.say(f"作品の置き場を {new_root} にしました（今ある作品は無かったので、移すものはありません）")
+            offer_flatpak_access(self)
+            return
+        total = sum(core._tree_stats(s)[1] for s, _ in plan["moves"])
+        box = QMessageBox(QMessageBox.Icon.Question, "作品の置き場",
+                          f"置き場を次に変えます。\n    {new_root}\n\n今ある作品など（約{core.human(total)}）も、新しい場所へ移しますか？\n\n"
+                          "・移す: 同じドライブならすぐ終わります。別のドライブだと、コピーのあとに元を消すので、時間がかかります。\n"
+                          "・移さない: 設定だけ変えます。今ある作品は古い場所に残り、一覧には出なくなります。", parent=self)
+        yes = box.addButton("移す", QMessageBox.ButtonRole.AcceptRole)
+        no = box.addButton("移さない（設定だけ変える）", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("やめる", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() not in (yes, no):
+            return
+        if box.clickedButton() is yes:
+            dlg = QProgressDialog("作品を移しています…（そのままお待ちください）", None, 0, 0, self)
+            dlg.setWindowTitle("DL Shelf")
+            dlg.setCancelButton(None)
+            dlg.show()
+            res: dict = {}
+
+            def work():
+                try:
+                    core.move_library(plan["moves"], self.bus.log.emit)
+                    res["ok"] = True
+                except Exception as e:  # noqa: BLE001
+                    res["err"] = str(e)
+            th = threading.Thread(target=work, daemon=True)
+            th.start()
+            while th.is_alive():
+                QApplication.processEvents()
+                time.sleep(0.05)
+            dlg.close()
+            if res.get("err"):
+                QMessageBox.warning(self, "作品の置き場", f"移せませんでした。設定は変えていません。\n{res['err']}")
+                return
+        core.apply_setup(HOME, new_root)
+        configure()
+        self.reload_library()
+        self.say(f"作品の置き場を {new_root} にしました")
+        offer_flatpak_access(self)
 
     def redo_setup_ui(self) -> None:
         if first_run_setup(force=True):

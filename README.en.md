@@ -72,6 +72,7 @@ First, use the menu item "診断情報をコピー…" (copy diagnostics). It co
   - Library, covers, browser login, log: `~/.local/share/dl-shelf`
   - Works: `~/Games/Game` (`~/Games/inbox` before import); patch and save backups are in `patch-backups` and `save-backups` next to it
   - Wine bottle: inside Bottles (Flatpak default: `~/.var/app/com.usebottles.bottles/data/bottles/bottles/`)
+- **Changing the library location** — menu "ボトル" → "作品の置き場を変える…" lets you pick a new folder (no config editing needed). It asks whether to move your existing works, the inbox and backups too. On the same drive that is instant; across drives it copies, verifies file count and size, then removes the original. Not available while a game is running.
 - **Uninstall** — delete the AppImage file. Delete the config folder and the data folder above to remove everything the app itself stored. **Works, backups and the bottle remain until you delete them yourself** (check you don't need the saves first).
 
 ## Network
