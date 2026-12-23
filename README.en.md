@@ -12,6 +12,18 @@ It is meant for people on Linux who run Windows works with the Flatpak version o
 > - Check DLsite's terms of service yourself. The tool never presses download buttons for you. It has no feature meant for redistributing or sharing works.
 > - No works or patch files are included in this repository.
 
+## Screenshots
+
+Taken with dummy sample works only.
+
+![Library](docs/screenshots/library.png)
+
+Right-click a work → "起動設定" (launch settings) to pick the Wine version, exe, locale and options per work.
+
+![Launch settings](docs/screenshots/launch-settings.png)
+
+(The app's interface is in Japanese.)
+
 ## Features
 
 - Built-in browser to log in to DLsite and download your purchases (the login stays in this app's own profile folder)
@@ -31,6 +43,44 @@ It is meant for people on Linux who run Windows works with the Flatpak version o
 5. **Select a work in the library and press "Launch".**
 
 If it does not work, see "Notes" and "About the AppImage" below.
+
+### Steam Deck (desktop mode)
+
+1. Hold the power button and choose "Switch to Desktop".
+2. Install Bottles (Flathub) from Discover, run it once and finish its first-time setup. Flatpak is already on the Deck.
+3. Download the AppImage from the Releases page in a browser, then right-click → Properties → allow executing. Continue from step 3 above.
+4. SteamOS allows user namespaces, so no extra setup should be needed.
+
+**This has not been tested on a real Steam Deck.**
+
+## Troubleshooting
+
+First, use the menu item "診断情報をコピー…" (copy diagnostics). It copies your OS, Bottles and Wine versions and the tail of the log, with work titles, product codes, your user name and home paths masked (read it before pasting). Paste it into an AI assistant such as ChatGPT or Claude and ask for help with "DL Shelf". There is no support, but this is the quickest route.
+
+- **Text shows as squares (□)** — no Japanese font. Install one (e.g. Noto Sans CJK), then use menu "ボトル" → "日本語フォントを設定…".
+- **A game won't start or exits immediately** — right-click the work → "起動設定" and try another Wine version (runner). Use "ゲームを終了" to clean up leftover Wine, then launch again. For garbled text, try another "ロケール" in the same dialog.
+- **"Runtime missing" (RPG Maker works etc.)** — menu "ボトル" (or right-click a work) → "RPGツクールのRTPを入れる…". It downloads from the official source.
+- **Applying a patch** — right-click a work → "パッチを当てる…" and pick the patch file from the work's distributor. Originals are backed up first; undo with "パッチを元に戻す…". Backups stay under `patch-backups`.
+- **Can't log in / downloads don't start** — the site may have changed. You can try setting `hide_qtwebengine_ua` to `true` (no guarantee).
+
+## Updating and uninstalling
+
+- **App update** — at startup the app checks GitHub Releases. If there is a newer version a red "アプリの更新あり" button appears at the top right. Pressing it asks for confirmation, then downloads the new AppImage, verifies its SHA-256 and replaces the current file (the old one is kept with a `.prev` suffix). Restart the app afterwards. When not run as an AppImage, it only opens the release page. To turn the check off, set `app_update_check` to `false` or run with `DLSHELF_NO_APP_UPDATE=1`.
+- **Where data lives**
+  - Config: `~/.config/dl-shelf/config.json`
+  - Library, covers, browser login, log: `~/.local/share/dl-shelf`
+  - Works: `~/Games/Game` (`~/Games/inbox` before import); patch and save backups are in `patch-backups` and `save-backups` next to it
+  - Wine bottle: inside Bottles (Flatpak default: `~/.var/app/com.usebottles.bottles/data/bottles/bottles/`)
+- **Uninstall** — delete the AppImage file. Delete the config folder and the data folder above to remove everything the app itself stored. **Works, backups and the bottle remain until you delete them yourself** (check you don't need the saves first).
+
+## Network
+
+By default the only thing this app contacts on its own is **GitHub, for the update check** (it only asks whether a newer version exists and sends no personal information; see above to turn it off).
+
+- DLsite is contacted when you browse in the built-in browser (same traffic as any browser), when importing a work to look up its cover and title (public product info only), and when you press "更新を確認" or enable the automatic check.
+- RPG Maker RTP is downloaded from the official source only when you ask for it from the menu.
+- When creating a bottle, Bottles downloads its own components (that is Bottles' traffic, not this app's).
+- No analytics, ads or usage reporting.
 
 ## Requirements (running from source)
 
@@ -61,6 +111,9 @@ Environment variables `DLSHELF_GAMES`, `DLSHELF_INBOX`, `DLSHELF_DATA`, `DLSHELF
 | `bottles_dir` | empty (read automatically from Bottles' own settings) |
 | `auto_update_check` | `false` (check for updates at startup; also togglable from the menu) |
 | `hide_qtwebengine_ua` | `false` (if `true`, removes `QtWebEngine` from the built-in browser's User-Agent. Try it only if login or downloads fail) |
+| `app_update_check` | `true` (app self-update check; looks at GitHub Releases only) |
+| `app_update_repo` | empty (where to look for updates, as `owner/repo`) |
+| `env_remove` | empty (list of environment variable names not passed to games; a trailing `*` matches a prefix, e.g. `CHROME_REMOTE_DESKTOP_*`) |
 
 ## Notes
 
@@ -75,10 +128,12 @@ Environment variables `DLSHELF_GAMES`, `DLSHELF_INBOX`, `DLSHELF_DATA`, `DLSHELF
 - On systems that restrict user namespaces (e.g. Ubuntu 24.04) it stops with a message that the sandbox is unavailable. Either relax the restriction (`sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`) or start with the environment variable `DLSHELF_NO_SANDBOX=1`. The latter weakens the built-in browser's safety net; use it at your own risk.
 - Release builds are made by GitHub Actions from tags (`.github/workflows/release.yml`; the steps are in `packaging/appimage/build.sh`). Component versions and hashes are pinned.
 
+
 ## Tests
 
     python3 tests/test_runner.py
     python3 tests/test_config.py
+    python3 tests/test_update.py
 
 ## License
 
