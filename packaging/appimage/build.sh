@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # DL Shelf の AppImage を作る（x86_64 の Linux 用）。
 # 使い方: VERSION=0.1.0 packaging/appimage/build.sh     → dist/DL_Shelf-0.1.0-x86_64.AppImage
-# 同梱するもの: Python 3.12（python-build-standalone）、PyQt6 と Web 部品、7-Zip。Bottles は同梱しない。
+# 同梱するもの: Python 3.12（python-build-standalone）、PyQt6 と Web 部品、SDL2（コントローラ用）、7-Zip。Bottles は同梱しない。
 # 部品の URL と SHA-256 は下の固定値だけ。一致しなければ何も作らずに止まる。
 set -euo pipefail
 
@@ -58,7 +58,7 @@ install -m 644 "$WORK/dl/NotoSansJP-VF.ttf" "$APPDIR/usr/share/dl-shelf/fonts/No
 install -m 644 "$WORK/dl/NotoSansJP-OFL.txt" "$APPDIR/usr/share/dl-shelf/fonts/OFL.txt"
 
 echo "== アプリ本体"
-install -m 644 "$ROOT/shelf.py" "$ROOT/shelf_core.py" "$ROOT/umu_runtime.py" "$APPDIR/usr/share/dl-shelf/"
+install -m 644 "$ROOT/shelf.py" "$ROOT/shelf_core.py" "$ROOT/umu_runtime.py" "$ROOT/gamepad.py" "$APPDIR/usr/share/dl-shelf/"
 echo "$VERSION" > "$APPDIR/usr/share/dl-shelf/VERSION"
 install -m 755 "$HERE/AppRun" "$APPDIR/AppRun"
 install -m 644 "$HERE/dl-shelf.desktop" "$APPDIR/dl-shelf.desktop"

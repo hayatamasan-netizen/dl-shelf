@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gamepad  # noqa: E402  コントローラ（SDL2）の入力。無い環境では何もしない
 import shelf_core as core  # noqa: E402  パッチ・更新確認・セーブ・ボトルの後片づけ（画面を持たない部分）
 import umu_runtime as umu  # noqa: E402  umu + Proton の取得・起動（画面を持たない部分）
 
@@ -616,6 +617,11 @@ class Shelf(QMainWindow):
         tabs.addTab(self.build_inbox(), "取り込み")
         self.tabs = tabs
         self.reload_library()
+        self.pad = gamepad.Gamepad(self.pad_action)  # コントローラで、一覧の移動と起動ができる
+        if self.pad.ok:
+            self.pad_timer = QTimer(self)
+            self.pad_timer.timeout.connect(lambda: self.pad.poll(time.monotonic()))
+            self.pad_timer.start(16)
         if CFG.get("app_update_check", True) and os.environ.get("DLSHELF_NO_APP_UPDATE") != "1":  # GitHub の Release だけを見る。失敗は黙って無視
             QTimer.singleShot(6000, self.check_app_update_bg)
         if CFG.get("auto_update_check", False):  # 既定はオフ（DLsiteへの問い合わせは手動の「更新を確認」で）
@@ -721,6 +727,31 @@ class Shelf(QMainWindow):
             self.update_label.setText(f"更新あり {n_update} 件" if n_update else "")
         if getattr(self, "tabs", None) is not None:
             self.tabs.setTabText(0, f"ライブラリ（更新 {n_update}）" if n_update else "ライブラリ")
+
+    def pad_action(self, name: str) -> None:
+        """コントローラの操作。Shelf が手前にあるときだけ効く（ゲーム中や他の窓の上では無視）。"""
+        if not self.isActiveWindow() or self.tabs.currentIndex() != 0 or QApplication.activeModalWidget():
+            return
+        lst = self.list
+        n = lst.count()
+        if n == 0:
+            return
+        cur = lst.currentRow()
+        if name == "accept":
+            if cur >= 0:
+                self.launch_selected()
+            return
+        if name == "back":
+            return
+        if cur < 0:
+            lst.setCurrentRow(0)
+            return
+        per_row = max(1, lst.viewport().width() // max(1, lst.gridSize().width()))
+        step = {"left": -1, "right": 1, "up": -per_row, "down": per_row}[name]
+        new = cur + step
+        if 0 <= new < n:
+            lst.setCurrentRow(new)
+            lst.scrollToItem(lst.currentItem())
 
     def current(self) -> dict | None:
         li = self.list.currentItem()
