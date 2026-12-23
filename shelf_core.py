@@ -587,6 +587,34 @@ def apply_setup(home: Path, root: Path) -> None:
     (root / "inbox").mkdir(parents=True, exist_ok=True)
 
 
+def flatpak_sees(path: Path, timeout: float = 90) -> bool | None:
+    """Flatpak 版の Bottles から path が見えるか。見える True / 見えない False / 調べられない None。
+    （標準の Bottles は、ホームの中でも、許可されていないフォルダは読めない。見えないと、起動が黙って失敗する）"""
+    try:
+        r = subprocess.run(["flatpak", "run", "--command=ls", BOTTLES_APP, str(path)], capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.returncode == 0
+
+
+def access_dir(games: Path, home: Path) -> Path:
+    """Bottles に見せるフォルダ。作品の置き場の親（取り込み前・RTP などもまとめて）。ホームそのものを渡すことはしない。"""
+    return games if games.parent == home else games.parent
+
+
+def grant_access_cmd(path: Path) -> list:
+    return ["flatpak", "override", "--user", f"--filesystem={path}", BOTTLES_APP]
+
+
+def grant_access(path: Path) -> tuple:
+    """Bottles（Flatpak）に path を読む許可を、このユーザーだけに追加する。(成否, メッセージ)"""
+    try:
+        r = subprocess.run(grant_access_cmd(path), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"許可を追加できませんでした: {e}"
+    return (True, "許可を追加しました") if r.returncode == 0 else (False, "許可を追加できませんでした: " + (r.stderr or r.stdout).strip()[-300:])
+
+
 def set_bottles_dir_override(p: Path | None) -> None:
     global _BOTTLES_OVERRIDE
     _BOTTLES_OVERRIDE = p

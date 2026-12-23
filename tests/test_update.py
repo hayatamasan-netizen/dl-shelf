@@ -85,5 +85,29 @@ for bad_s in (title, maker, "RJ01234567", "alice99", "/home/", "bob@example.com"
 chk("keeps useful facts", "Test Linux" in txt and "wine failed" in txt and "<games>" in txt)
 chk("empty log ok", "(なし)" in c.build_diagnostics(info, "", home, {}, []))
 
+# --- Flatpak から作品フォルダが見えるか / 許可の追加
+import subprocess
+class RR:
+    def __init__(s, rc, out="", err=""): s.returncode, s.stdout, s.stderr = rc, out, err
+real_run = subprocess.run
+seen_cmds = []
+def fake_run(cmd, **kw):
+    seen_cmds.append(cmd); return RR(0 if "ok" in str(cmd[-1]) else 2)
+subprocess.run = fake_run
+try:
+    chk("flatpak_sees True when ls works", c.flatpak_sees(Path("/x/ok")) is True and seen_cmds[-1][:3] == ["flatpak", "run", "--command=ls"])
+    chk("flatpak_sees False when ls fails", c.flatpak_sees(Path("/x/no")) is False)
+    subprocess.run = lambda cmd, **kw: (_ for _ in ()).throw(OSError("nope"))
+    chk("flatpak_sees None when flatpak missing", c.flatpak_sees(Path("/x")) is None)
+    subprocess.run = lambda cmd, **kw: RR(0)
+    chk("grant_access ok", c.grant_access(Path("/x/Games"))[0] is True)
+    subprocess.run = lambda cmd, **kw: RR(1, "", "boom")
+    ok, msg = c.grant_access(Path("/x/Games"))
+    chk("grant_access failure reported", ok is False and "boom" in msg)
+finally:
+    subprocess.run = real_run
+chk("grant cmd is a user-level, single-path override", c.grant_access_cmd(Path("/x/Games")) == ["flatpak", "override", "--user", "--filesystem=/x/Games", c.BOTTLES_APP])
+chk("access_dir: parent of games, never the whole home", c.access_dir(Path("/h/u/Games/Game"), Path("/h/u")) == Path("/h/u/Games") and c.access_dir(Path("/h/u/Game"), Path("/h/u")) == Path("/h/u/Game"))
+
 print("FAILED:", fails) if fails else print("ALL PASSED")
 sys.exit(1 if fails else 0)

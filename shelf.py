@@ -456,8 +456,15 @@ def run_in_bottle(exe: Path, args: list[str], cwd: Path | None = None, locale: s
            "run", "-b", BOTTLE, "-e", str(exe)]
     if args:
         cmd += ["--", *args]
+    # 失敗の理由が残るように、出力は DATA/last-launch.log に残す（直近の1回分）
+    try:
+        out = open(DATA / "last-launch.log", "wb")
+    except OSError:
+        out = subprocess.DEVNULL
     proc = subprocess.Popen(cmd, env=env, cwd=str(cwd or exe.parent), stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                            stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    if out is not subprocess.DEVNULL:
+        out.close()
     RUNNING.append(proc)
     return proc
 
@@ -686,9 +693,22 @@ class Shelf(QMainWindow):
         return core.align_runner(BOTTLE, BOTTLE_DIR, HOME, want, self.default_runner(), self.bus.log.emit)
 
     def start_game(self, it: dict) -> None:
-        run_in_bottle(it["exe"], it["args"], locale=it.get("locale"))
+        proc = run_in_bottle(it["exe"], it["args"], locale=it.get("locale"))
+        QTimer.singleShot(10000, lambda: self.check_launch_failure(proc))
         self.say(f'起動しました: {it["title"]}（窓が出るまで数十秒かかることがあります）')
         self.showMinimized()  # 起動した窓や小窓が Shelf の裏に隠れないように
+
+    def check_launch_failure(self, proc) -> None:
+        """起動してすぐ終わり、理由が「Flatpak から見えない場所」なら、許可の追加を案内する。"""
+        if proc.poll() is None:
+            return
+        try:
+            tail = (DATA / "last-launch.log").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        if "not accessible by the Flatpak" in tail:
+            self.say("起動に失敗しました: Bottles（Flatpak）から作品のフォルダが見えません")
+            offer_flatpak_access(self)
 
     def default_runner(self) -> str | None:
         """作品ごとに指定が無いときのランナー。最初に見たボトルの設定を覚えておく。"""
@@ -798,6 +818,10 @@ class Shelf(QMainWindow):
             tail = "\n".join((DATA / "shelf.log").read_text(encoding="utf-8", errors="replace").splitlines()[-80:])
         except OSError:
             tail = ""
+        try:
+            tail += "\n\n## 直近の起動の出力\n" + "\n".join((DATA / "last-launch.log").read_text(encoding="utf-8", errors="replace").splitlines()[-25:])
+        except OSError:
+            pass
         terms = set()
         for i in self.items:
             terms.update(x for x in (i.get("title"), i.get("maker"), i.get("dir").name if i.get("dir") else None) if x)
@@ -1704,6 +1728,24 @@ class Shelf(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
 
+def offer_flatpak_access(parent=None) -> bool:
+    """作品の置き場が Bottles（Flatpak）から見えるか確かめ、見えなければ、許可の追加を確認してから行う。見える状態なら True。"""
+    target = core.access_dir(GAMES, HOME)
+    if core.flatpak_sees(GAMES) is not False:
+        return True
+    cmd = " ".join(core.grant_access_cmd(target))
+    if QMessageBox.question(
+            parent, "Bottles にフォルダの許可が要ります",
+            f"Flatpak 版の Bottles は、許可されたフォルダしか読めません。\n今のままだと、作品は起動できません。\n\n"
+            f"次のフォルダを Bottles が読めるように、許可を追加しますか？\n    {target}\n\n"
+            f"（このユーザーだけの設定です。次のコマンドと同じです）\n    {cmd}") != QMessageBox.StandardButton.Yes:
+        return False
+    ok, msg = core.grant_access(target)
+    ok = ok and core.flatpak_sees(GAMES) is not False
+    QMessageBox.information(parent, "Bottles の許可", msg if ok else (msg if "できません" in msg else "許可を追加しましたが、まだ見えません。") )
+    return ok
+
+
 def first_run_setup(force: bool = False) -> bool:
     """最初の起動の案内。ライブラリの置き場をフォルダ選択で決め、必要なもの（Flatpak・Bottles・7z・ボトル）を確認して、
     ボトルが無ければ作るか聞く。設定ファイルは自動で書く。決めたら True。"""
@@ -1742,6 +1784,8 @@ def first_run_setup(force: bool = False) -> bool:
         dlg.close()
         ok, msg = box["r"]
         QMessageBox.information(None, "ボトル", msg)
+    if bottles_ok:
+        offer_flatpak_access(None)
     return True
 
 
