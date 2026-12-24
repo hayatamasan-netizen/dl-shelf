@@ -6,6 +6,7 @@
 ログイン情報はこのアプリ専用のプロファイル (~/.local/share/dl-shelf/profile) に残る。
 パスやボトル名は ~/.config/dl-shelf/config.json か環境変数 DLSHELF_* で変えられる（README 参照）。
 """
+import atexit
 import difflib
 import json
 import os
@@ -34,6 +35,7 @@ from PyQt6.QtWidgets import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gamepad  # noqa: E402  コントローラ（SDL2）の入力。無い環境では何もしない
+import padmap  # noqa: E402  作品ごとの「ボタン→キー」割り当て（AntiMicroX）
 import shelf_core as core  # noqa: E402  パッチ・更新確認・セーブ・ボトルの後片づけ（画面を持たない部分）
 import umu_runtime as umu  # noqa: E402  umu + Proton の取得・起動（画面を持たない部分）
 
@@ -443,7 +445,7 @@ def scan_library() -> list[dict]:
             items.append({"key": key, "maker": maker.name, "title": work.name, "dir": work,
                           "rj": info.get("rj") or "", "mtime": mtime,
                           "exe": exe, "installer": installer, "args": info.get("args", []),
-                          "runner": info.get("runner") or "", "locale": info.get("locale") or "", "own_env": bool(info.get("own_env")), "proton": info.get("proton") or "",
+                          "runner": info.get("runner") or "", "locale": info.get("locale") or "", "own_env": bool(info.get("own_env")), "proton": info.get("proton") or "", "pad": info.get("pad") or "",
                           "site": info.get("site"),
                           "latest": info.get("latest"), "seen": info.get("seen"),
                           "update": core.update_flag(info.get("latest"), info.get("seen"), mtime),
@@ -622,6 +624,10 @@ class Shelf(QMainWindow):
             self.pad_timer = QTimer(self)
             self.pad_timer.timeout.connect(lambda: self.pad.poll(time.monotonic()))
             self.pad_timer.start(16)
+        self.amx: padmap.AntiMicroX | None = None  # このアプリが起動した AntiMicroX（作品が終わったら止める）
+        self.amx_timer = QTimer(self)
+        self.amx_timer.timeout.connect(self.pad_map_watch)
+        self.amx_timer.start(2000)
         if CFG.get("app_update_check", True) and os.environ.get("DLSHELF_NO_APP_UPDATE") != "1":  # GitHub の Release だけを見る。失敗は黙って無視
             QTimer.singleShot(6000, self.check_app_update_bg)
         if CFG.get("auto_update_check", False):  # 既定はオフ（DLsiteへの問い合わせは手動の「更新を確認」で）
@@ -729,7 +735,11 @@ class Shelf(QMainWindow):
             self.tabs.setTabText(0, f"ライブラリ（更新 {n_update}）" if n_update else "ライブラリ")
 
     def pad_action(self, name: str) -> None:
-        """コントローラの操作。Shelf が手前にあるときだけ効く（ゲーム中や他の窓の上では無視）。"""
+        """コントローラの操作。Shelf が手前にあるときだけ効く（ゲーム中や他の窓の上では無視）。
+        ただし config（SELECT+START の長押し）は、ゲーム中でも効いて、割り当ての設定画面を前へ出す。"""
+        if name == "config":
+            self.pad_map_show()
+            return
         if not self.isActiveWindow() or self.tabs.currentIndex() != 0 or QApplication.activeModalWidget():
             return
         lst = self.list
@@ -853,7 +863,37 @@ class Shelf(QMainWindow):
         proc = run_in_bottle(it["exe"], it["args"], locale=it.get("locale"), **env_kwargs(it))
         QTimer.singleShot(10000, lambda: self.check_launch_failure(proc))
         self.say(f'起動しました: {it["title"]}（窓が出るまで数十秒かかることがあります）')
+        self.pad_map_start(it)
         self.showMinimized()  # 起動した窓や小窓が Shelf の裏に隠れないように
+
+    def pad_map_start(self, it: dict) -> None:
+        """作品の「ボタン→キー」割り当てがあれば、AntiMicroX をその割り当てで立ち上げる。"""
+        try:
+            prof = padmap.profile_for(it, APP_DIR, HOME)
+            if prof is None:
+                return
+            cmd = padmap.find_antimicrox(CFG, HOME)
+            if cmd is None:
+                self.say("この作品にはコントローラの割り当てがありますが、AntiMicroX が見つかりません（~/Applications に置くか、設定 antimicrox で指定）")
+                return
+            if self.amx is None:
+                self.amx = padmap.AntiMicroX(cmd)
+                atexit.register(self.amx.stop)  # Shelf を閉じたときに、自分が起動した分を残さない
+            threading.Thread(target=self.amx.start, args=(prof,), daemon=True).start()
+            self.say(f'コントローラの割り当てを使います（{prof.stem}）。SELECT+START の長押しで設定画面が出ます')
+        except Exception as e:  # noqa: BLE001  割り当ての失敗でゲームの起動は止めない
+            self.say(f"コントローラの割り当てを始められませんでした: {e}")
+
+    def pad_map_watch(self) -> None:
+        """ゲームが全部終わったら、自分が起動した AntiMicroX を止める。"""
+        if self.amx is not None and self.amx.proc is not None and not running_games():
+            amx = self.amx
+            threading.Thread(target=amx.stop, daemon=True).start()
+
+    def pad_map_show(self) -> None:
+        """割り当ての設定画面（AntiMicroX）を前へ出す。"""
+        if self.amx is not None and self.amx.running():
+            threading.Thread(target=self.amx.show, daemon=True).start()
 
     def check_launch_failure(self, proc) -> None:
         """起動してすぐ終わり、理由が「Flatpak から見えない場所」なら、許可の追加を案内する。"""
@@ -1339,6 +1379,22 @@ class Shelf(QMainWindow):
         return box.get("v")
 
     # --- 作品ごとの起動設定 ---
+    def pad_map_edit(self, it: dict, mode: str) -> None:
+        """この作品の割り当てを AntiMicroX の画面で編集する（ゲームの外から）。"""
+        m = padmap.effective_mode(mode, it["dir"])
+        if m == "none":
+            self.say("この作品は割り当てを使わない設定です。ひな形か専用を選んでください")
+            return
+        prof = padmap.profile_for({**it, "pad": m}, APP_DIR, HOME)
+        cmd = padmap.find_antimicrox(CFG, HOME)
+        if prof is None or cmd is None:
+            self.say("AntiMicroX が見つかりません（~/Applications に置くか、設定 antimicrox で指定）")
+            return
+        try:
+            subprocess.Popen([*cmd, "--profile", str(prof)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            self.say(f"AntiMicroX を開けませんでした: {e}")
+
     def launch_settings_ui(self, it: dict) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle(f"起動設定: {it['title']}")
@@ -1387,6 +1443,16 @@ class Shelf(QMainWindow):
             form.addRow(pb)
         if BACKEND == "bottles":
             form.addRow(QLabel("※ランナーを変えると、次の起動のときにボトルの設定が切り替わります"))
+        padc = QComboBox()  # キーしか受け付けない作品用に、ボタン→キーの割り当て（AntiMicroX）を持つ
+        for k, label in padmap.MODES:
+            padc.addItem(label, k)
+        padc.setCurrentIndex(max(0, padc.findData(it.get("pad") or "auto")))
+        form.addRow("コントローラの割り当て（キー用）", padc)
+        pad_btn = QPushButton("割り当てを編集…（AntiMicroX を開く）")
+        pad_btn.clicked.connect(lambda: self.pad_map_edit(it, padc.currentData()))
+        form.addRow(pad_btn)
+        form.addRow(QLabel("※ツクール系のひな形は、ツクール系の全作品で共通です。この作品だけ変えたいときは「この作品専用」を選びます。"
+                           "編集したら AntiMicroX の画面で保存してください。遊んでいる最中は SELECT+START の長押しで同じ画面が出ます"))
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(dlg.accept)
         bb.rejected.connect(dlg.reject)
@@ -1394,7 +1460,7 @@ class Shelf(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             fields = {"runner": (runner.currentData() or None) if BACKEND == "bottles" else it["runner"] or None, "args": args.text().split(),
                       **({"own_env": own.isChecked(), "proton": pcombo.currentData() or None} if BACKEND == "umu" else {}),
-                      "locale": loc.currentData() or None}
+                      "locale": loc.currentData() or None, "pad": (padc.currentData() if padc.currentData() != "auto" else None)}
             if exe.currentText():
                 fields.update(exe=exe.currentText(), installer=False)
             update_entry(it["key"], **fields)

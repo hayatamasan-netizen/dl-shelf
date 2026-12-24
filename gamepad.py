@@ -10,10 +10,12 @@ from typing import Callable
 AXIS_ON = 16000      # スティックを「倒した」とみなす値（最大 32767）
 REPEAT_FIRST = 0.40  # 押しっぱなしの、最初のくり返しまでの秒数
 REPEAT_NEXT = 0.12   # 2回目以降の間隔
+CONFIG_HOLD = 1.2    # SELECT と START を同時に押し続けて「割り当ての設定画面」を呼ぶまでの秒数
 
 
 class Gamepad:
-    """poll() を 60Hz ほどで呼ぶと、コールバック on_action(名前) が呼ばれる。名前: up down left right accept back."""
+    """poll() を 60Hz ほどで呼ぶと、コールバック on_action(名前) が呼ばれる。名前: up down left right accept back config.
+    config は、SELECT+START の長押し（ゲーム中でも、Shelf が裏にいても届く）。"""
 
     def __init__(self, on_action: Callable[[str], None]) -> None:
         self.on_action = on_action
@@ -22,6 +24,9 @@ class Gamepad:
         self.pads: dict[int, object] = {}   # instance id → SDL_GameController*
         self.held: dict[str, float] = {}    # 方向 → 次にくり返す時刻
         self.axis_dir: dict[tuple[int, int], str | None] = {}
+        self.combo_since: float | None = None  # SELECT と START が両方押された時刻
+        self.combo_done = False
+        self.down: set[int] = set()  # いま押されているボタン
         os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")  # 自前の窓を持たないので、これが無いと入力が来ない
         try:
             import sdl2  # 同梱の pysdl2（AppImage 以外では、無ければ使わない）
@@ -79,15 +84,27 @@ class Gamepad:
                     s.SDL_GameControllerClose(pad)
                 self.held.clear()
             elif t == s.SDL_CONTROLLERBUTTONDOWN:
+                self.down.add(ev.cbutton.button)
                 name = btn.get(ev.cbutton.button)
+                if ev.cbutton.button == s.SDL_CONTROLLER_BUTTON_START and s.SDL_CONTROLLER_BUTTON_BACK in self.down:
+                    name = None  # SELECT を押しながらの START は「決定」にしない（設定画面を呼ぶ操作）
                 if name:
                     self._fire(name, now)
             elif t == s.SDL_CONTROLLERBUTTONUP:
+                self.down.discard(ev.cbutton.button)
                 name = btn.get(ev.cbutton.button)
                 if name:
                     self._release(name)
             elif t == s.SDL_CONTROLLERAXISMOTION:
                 self._axis(ev.caxis.which, ev.caxis.axis, ev.caxis.value, now)
+        both = {s.SDL_CONTROLLER_BUTTON_BACK, s.SDL_CONTROLLER_BUTTON_START} <= self.down
+        if not both:
+            self.combo_since, self.combo_done = None, False
+        elif self.combo_since is None:
+            self.combo_since = now
+        elif not self.combo_done and now - self.combo_since >= CONFIG_HOLD:
+            self.combo_done = True  # 押しっぱなしでも 1 回だけ
+            self.on_action("config")
         for name, due in list(self.held.items()):  # 押しっぱなしのくり返し
             if now >= due:
                 self.held[name] = now + REPEAT_NEXT
