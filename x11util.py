@@ -161,6 +161,11 @@ def hand_focus_away(own: list[int]) -> None:
             a = _Attr()
             if w in own or not x.XGetWindowAttributes(d, w, ctypes.byref(a)) or a.map_state != 2 or a.width < 200:
                 continue
+            if _name(w).startswith("DL Shelf"):  # Shelf 自身ではなく、ゲームへ移したい
+                continue
+            kinds = _prop_ids(w, b"_NET_WM_WINDOW_TYPE")  # パネルやデスクトップは除く（種類が無い・NORMAL だけ）
+            if kinds and x.XInternAtom(d, b"_NET_WM_WINDOW_TYPE_NORMAL", 0) != kinds[0]:  # 先頭が望ましい種類
+                continue
             ev = _ClientMessage()
             ev.type, ev.send_event, ev.display, ev.window = 33, 1, d, w
             ev.message_type = x.XInternAtom(d, b"_NET_ACTIVE_WINDOW", 0)
