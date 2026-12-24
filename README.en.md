@@ -20,6 +20,7 @@ The screenshot uses dummy works (samples).
 - Per-work launch settings (which Wine version runs it, fixes for garbled Japanese text, launch options, and so on).
 - Apply and undo patches. Back up and restore saves.
 - Check works for updates.
+- **Browse the library and launch works with a game controller.** Pick a work with the D-pad or the left stick, and launch it with the A or START button (it only responds while the app is in front). I have confirmed this with a virtual gamepad, but **not yet with a real controller**. Controls inside a game depend on that game's own support.
 - Your login state and anything the browser remembered for you (form input) stay **only on this computer**. The app never sends them anywhere.
 
 ## 3. What it cannot do
@@ -31,6 +32,9 @@ The screenshot uses dummy works (samples).
 - It runs on x86_64 Linux only. It does not run on Windows or Mac.
 - It is not a way to run DLsite's official apps themselves.
 - Not every work is guaranteed to run.
+- It does not guarantee that works using Soft Denchi or other DRM mechanisms will run.
+- Works that are only available through DLsite Play (no download) cannot be imported.
+- It has no feature to circumvent DRM.
 - There is no support for questions or bug reports (Issues are closed).
 
 ## 4. Disclaimer
@@ -77,7 +81,7 @@ To install by hand:
 
 ## 7. Playing
 
-1. Select a work in the library and press "Launch". The window can take tens of seconds to appear.
+1. Select a work in the library and press "Launch". The window can take tens of seconds to appear. With a controller you can also pick with the D-pad (or left stick) and launch with the A button.
 2. To stop, quit inside the game or press "Stop games" in the app.
 3. Right-click a work to:
    - Open its launch settings (which exe to start, the Wine version, settings for works with garbled text, launch options)

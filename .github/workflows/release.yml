@@ -49,7 +49,7 @@ jobs:
         run: |
           (cd dist && sha256sum *.AppImage > SHA256SUMS)
           printf '%s\n' \
-            "DLsite 向けの非公式ツール。サポートなし・自己責任。Bottles（Flatpak 版）は別に入れてください。使い方は README を参照。" \
-            "Unofficial tool for DLsite. No support, use at your own risk. Install Bottles (Flatpak) separately. See the README." > notes.txt
+            "DLsite 向けの非公式ツール。サポートなし・自己責任。初回にゲームを動かす部品（umu と GE-Proton）を公式の配布元から落とします。使い方は README を参照。" \
+            "Unofficial tool for DLsite. No support, use at your own risk. On first run it downloads the game runtime (umu and GE-Proton) from the official sources. See the README." > notes.txt
           gh release create "$GITHUB_REF_NAME" dist/*.AppImage dist/SHA256SUMS \
             --title "DL Shelf $GITHUB_REF_NAME" --notes-file notes.txt
