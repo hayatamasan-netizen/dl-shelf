@@ -63,8 +63,13 @@ echo "$VERSION" > "$APPDIR/usr/share/dl-shelf/VERSION"
 install -m 755 "$HERE/AppRun" "$APPDIR/AppRun"
 install -m 644 "$HERE/dl-shelf.desktop" "$APPDIR/dl-shelf.desktop"
 install -m 644 "$HERE/dl-shelf.png" "$APPDIR/dl-shelf.png"
-mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
-install -m 644 "$HERE/dl-shelf.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/dl-shelf.png"
+install -m 644 "$HERE/dl-shelf.png" "$APPDIR/usr/share/dl-shelf/dl-shelf.png"   # ウィンドウのアイコン（shelf.py が読む）
+for sz in 16 24 32 48 64 128 256 512; do
+  mkdir -p "$APPDIR/usr/share/icons/hicolor/${sz}x${sz}/apps"
+  install -m 644 "$HERE/icons/dl-shelf-$sz.png" "$APPDIR/usr/share/icons/hicolor/${sz}x${sz}/apps/dl-shelf.png"
+done
+mkdir -p "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+install -m 644 "$HERE/dl-shelf.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/dl-shelf.svg"
 
 echo "== AppImage にまとめる"
 FILE="$OUT/DL_Shelf-$VERSION-x86_64.AppImage"

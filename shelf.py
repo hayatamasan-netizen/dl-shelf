@@ -746,9 +746,14 @@ class Shelf(QMainWindow):
         if cur < 0:
             lst.setCurrentRow(0)
             return
-        per_row = max(1, lst.viewport().width() // max(1, lst.gridSize().width()))
-        step = {"left": -1, "right": 1, "up": -per_row, "down": per_row}[name]
-        new = cur + step
+        if name in ("left", "right"):
+            new = cur + (-1 if name == "left" else 1)
+        else:  # 上下は、実際に並んでいる1行の枚数ぶん動く（画面の幅から計算せず、アイコンの位置を数える）
+            y0 = lst.visualItemRect(lst.item(0)).y()
+            per_row = max(1, sum(1 for i in range(n) if lst.visualItemRect(lst.item(i)).y() == y0))
+            new = cur + (per_row if name == "down" else -per_row)
+            if new >= n and cur // per_row < (n - 1) // per_row:  # 最後の行が短いとき、真下が無ければ最後の1枚へ
+                new = n - 1
         if 0 <= new < n:
             lst.setCurrentRow(new)
             lst.scrollToItem(lst.currentItem())
@@ -2188,6 +2193,10 @@ def main() -> int:
         print("selftest OK: Qt", __import__("PyQt6.QtCore", fromlist=["x"]).QT_VERSION_STR, "| 7z:", core.sevenzip())
         return 0
     app = QApplication(sys.argv)
+    for cand in (APP_DIR / "dl-shelf.png", APP_DIR / "packaging" / "appimage" / "dl-shelf.png"):  # ウィンドウ・タスクバーのアイコン
+        if cand.is_file():
+            app.setWindowIcon(QIcon(str(cand)))
+            break
     if core.needs_setup(HOME):
         first_run_setup()
     win = Shelf()
