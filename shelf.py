@@ -23,7 +23,7 @@ import zipfile
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPainter, QPixmap
 from PyQt6.QtWebEngineCore import QWebEngineDownloadRequest, QWebEnginePage, QWebEngineProfile
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
@@ -2193,7 +2193,9 @@ def main() -> int:
         print("selftest OK: Qt", __import__("PyQt6.QtCore", fromlist=["x"]).QT_VERSION_STR, "| 7z:", core.sevenzip())
         return 0
     app = QApplication(sys.argv)
-    for cand in (APP_DIR / "dl-shelf.png", APP_DIR / "packaging" / "appimage" / "dl-shelf.png"):  # ウィンドウ・タスクバーのアイコン
+    # アイコンは、デスクトップファイルの Icon で出す（X11 では QIcon だけだとウィンドウに付かないことがある）。ファイル名は環境変数で変えられる
+    QGuiApplication.setDesktopFileName(os.environ.get("DLSHELF_DESKTOP_FILE") or "dl-shelf")
+    for cand in (APP_DIR / "dl-shelf.png", APP_DIR / "packaging" / "appimage" / "dl-shelf.png"):  # 上が使えないときの保険
         if cand.is_file():
             app.setWindowIcon(QIcon(str(cand)))
             break
