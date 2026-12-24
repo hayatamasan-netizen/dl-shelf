@@ -21,7 +21,7 @@ The screenshot uses dummy works (samples).
 - Apply and undo patches. Back up and restore saves.
 - Check works for updates.
 - **Browse the library and launch works with a game controller.** Pick a work with the D-pad or the left stick, and launch it with the A or START button (it only responds while the app is in front). I have confirmed this with a virtual gamepad, but **not yet with a real controller**. Controls inside a game depend on that game's own support.
-- **Per-work button → key mapping for key-only games (via AntiMicroX, which you install yourself).** RPG Maker titles share one template; any work can have its own mapping. Launching a work starts AntiMicroX with that mapping and it stops when the game ends. Holding SELECT+START during a game brings up the mapping window in front (xdotool is used to raise it). Verified with a virtual gamepad, but **not yet with a real controller**. Without AntiMicroX this feature is simply unused.
+- **Per-work button → key mapping for key-only games (via AntiMicroX; if a controller is connected and a work has a mapping, you are asked whether to install it, and Bottle menu → Add-ons lets you install, update or remove it at any time — version pinned, SHA-256 verified).** RPG Maker titles share one template; any work can have its own mapping. Launching a work starts AntiMicroX with that mapping and it stops when the game ends. Holding SELECT+START during a game brings up the mapping window in front. Verified with a virtual gamepad, but **not yet with a real controller**. Without AntiMicroX this feature is simply unused.
 - Your login state and anything the browser remembered for you (form input) stay **only on this computer**. The app never sends them anywhere.
 
 ## 3. What it cannot do
@@ -50,7 +50,7 @@ The screenshot uses dummy works (samples).
 
 ## 5. Installation
 
-You need: x86_64 Linux and an internet connection.
+You need: x86_64 Linux and an internet connection. AppImages open through FUSE (libfuse2); if double-clicking does nothing (e.g. recent Ubuntu), run `./DL_Shelf-*.AppImage --appimage-extract-and-run` (the one-line installer switches the menu entry to this mode when FUSE is missing). Games are drawn with Vulkan, so a Vulkan-capable GPU driver is required; Shelf checks before launching and says "Vulkan is not available" if it is missing.
 
 **Install with one command** (downloads the AppImage, verifies its SHA-256, and registers it in your app menu; no admin rights needed):
 

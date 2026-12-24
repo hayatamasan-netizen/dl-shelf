@@ -39,3 +39,55 @@ assert padmap.find_antimicrox({}, home) is None or padmap.find_antimicrox({}, ho
 (home / "Applications" / "AntiMicroX.AppImage").write_text("")
 assert padmap.find_antimicrox({}, home) == [str(home / "Applications" / "AntiMicroX.AppImage")]
 print("padmap ok")
+
+# --- 追加機能（addons）---
+import addons  # noqa: E402
+
+data = t / "data"
+assert addons.status(data, "antimicrox", t / "nohome")["state"] == "none"
+fake = t / "fake.AppImage"
+fake.write_bytes(b"x")
+import hashlib  # noqa: E402
+a = addons.ADDONS["antimicrox"]
+saved = dict(a)
+a["sha256"] = hashlib.sha256(b"x").hexdigest()
+a["url"] = "https://github.com/x/y"
+
+
+class _R:  # 偽の応答
+    headers = {"Content-Length": "1"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *e):
+        return False
+    _d = [b"x", b""]
+
+    def read(self, n):
+        return self._d.pop(0) if self._d else b""
+
+
+p = addons.install(data, "antimicrox", opener=lambda req, timeout=60: _R())
+assert p.is_file() and p.stat().st_mode & 0o111 and addons.status(data, "antimicrox", t)["state"] == "ok"
+assert padmap.find_antimicrox({}, t / "nohome", data) == [str(p)]  # 追加機能で入れたものが使われる
+a["version"] = "9.9.9"
+assert addons.status(data, "antimicrox", t)["state"] == "update"  # 推す版が変わると「更新」
+assert addons.remove(data, "antimicrox") and addons.status(data, "antimicrox", t / "nohome")["state"] == "none"
+a.update(saved)
+bad = False
+try:
+    addons.ADDONS["antimicrox"]["sha256"] = "0" * 64
+    addons.ADDONS["antimicrox"]["url"] = "https://github.com/x/y"
+    _R._d = [b"x", b""]
+    addons.install(data, "antimicrox", opener=lambda req, timeout=60: _R())
+except ValueError:
+    bad = True
+assert bad and addons.status(data, "antimicrox", t / "nohome")["state"] == "none"  # ハッシュ違いは置かない
+a.update(saved)
+
+import vulkan  # noqa: E402
+assert vulkan.check()[0] in ("ok", "no-loader", "no-device", "error")
+import x11util  # noqa: E402
+assert x11util.find_windows("no-such-window-xyz") == []
+print("addons ok")
