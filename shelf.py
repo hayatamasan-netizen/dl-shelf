@@ -36,6 +36,7 @@ from PyQt6.QtWidgets import (
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gamepad  # noqa: E402  コントローラ（SDL2）の入力。無い環境では何もしない
 import padmap  # noqa: E402  作品ごとの「ボタン→キー」割り当て（AntiMicroX）
+import winicon  # noqa: E402  X11 の窓にアイコンを持たせる（_NET_WM_ICON）
 import shelf_core as core  # noqa: E402  パッチ・更新確認・セーブ・ボトルの後片づけ（画面を持たない部分）
 import umu_runtime as umu  # noqa: E402  umu + Proton の取得・起動（画面を持たない部分）
 
@@ -2264,6 +2265,7 @@ def main() -> int:
     for cand in (APP_DIR / "dl-shelf.png", APP_DIR / "packaging" / "appimage" / "dl-shelf.png"):  # 上が使えないときの保険
         if cand.is_file():
             app.setWindowIcon(QIcon(str(cand)))
+            winicon.install(app, str(cand))  # X11 では、窓そのものにアイコンを持たせる（.desktop が無くても、窓とタスクバーに出る）
             break
     if core.needs_setup(HOME):
         first_run_setup()
