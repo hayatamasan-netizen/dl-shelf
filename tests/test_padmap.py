@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import glob
 import padmap  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,3 +92,15 @@ assert vulkan.check()[0] in ("ok", "no-loader", "no-device", "error")
 import x11util  # noqa: E402
 assert x11util.find_windows("no-such-window-xyz") == []
 print("addons ok")
+
+
+# コントローラがつながっているときだけ AntiMicroX を立ち上げる（その判定）
+class _P:
+    def __init__(self, ok, pads):
+        self.ok, self.pads = ok, pads
+
+
+assert padmap.controller_present(_P(True, {1: object()})) is True
+assert padmap.controller_present(_P(True, {})) is False  # SDL が使えて、つながっていない
+assert padmap.controller_present(_P(False, {})) == bool(glob.glob("/dev/input/js*"))  # SDL なしは js デバイスで見る
+print("controller_present ok")

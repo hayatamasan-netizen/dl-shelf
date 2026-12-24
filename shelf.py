@@ -889,10 +889,13 @@ class Shelf(QMainWindow):
         self.showMinimized()  # 起動した窓や小窓が Shelf の裏に隠れないように
 
     def pad_map_start(self, it: dict) -> None:
-        """作品の「ボタン→キー」割り当てがあれば、AntiMicroX をその割り当てで立ち上げる。無ければ（コントローラがあるとき）入れるか聞く。"""
+        """作品の「ボタン→キー」割り当てがあり、コントローラがつながっているときだけ、AntiMicroX をその割り当てで立ち上げる。AntiMicroX が無ければ入れるか聞く。"""
         try:
             prof = padmap.profile_for(it, APP_DIR, HOME)
             if prof is None:
+                return
+            if not padmap.controller_present(self.pad):  # コントローラが無いときは、AntiMicroX を立ち上げない（聞きもしない）
+                self.say("コントローラがつながっていないので、ボタンの割り当て（AntiMicroX）は使いません")
                 return
             cmd = padmap.find_antimicrox(CFG, HOME, DATA)
             if cmd is None:

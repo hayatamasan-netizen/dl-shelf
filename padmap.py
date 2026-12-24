@@ -1,7 +1,7 @@
 """作品ごとの「ボタン → キー」割り当て。AntiMicroX（別のソフト）に任せる。画面を持たない部分。
 キーしか受け付けない作品（ツクール系など）を、コントローラで遊べるようにするための仕組み。
 - 割り当ては AntiMicroX のプロファイル（.amgp）で持つ。ツクール系は共通のひな形を 1 つ使い回す。
-- 作品を起動すると、その割り当てで AntiMicroX が立ち上がり、作品が終わると止まる。
+- 作品を起動すると（コントローラがつながっているときだけ）、その割り当てで AntiMicroX が立ち上がり、作品が終わると止まる。
 - 作品専用の割り当ては、ひな形のコピーから始める。"""
 from __future__ import annotations
 
@@ -21,6 +21,14 @@ TEMPLATES = {"rpgmaker": "rpgmaker.amgp"}
 
 def pad_dir(home: Path) -> Path:
     return Path(home) / ".config" / "dl-shelf" / "pad"
+
+
+def controller_present(pad) -> bool:
+    """コントローラがつながっているか。pad は gamepad.Gamepad（SDL が使えるなら、その一覧を見る）。
+    SDL が使えない環境では、/dev/input/js* があるかで見る。"""
+    if pad is not None and getattr(pad, "ok", False):
+        return bool(getattr(pad, "pads", None))
+    return bool(glob.glob("/dev/input/js*"))
 
 
 def find_antimicrox(cfg: dict, home: Path, data: Path | None = None) -> list[str] | None:
