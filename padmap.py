@@ -120,6 +120,11 @@ def _own_amx_pids() -> list[int]:
     return out
 
 
+def antimicrox_running() -> bool:
+    """AntiMicroX が（誰が起動したものでも）動いているか。"""
+    return bool(_own_amx_pids())
+
+
 class AntiMicroX:
     """AntiMicroX の起動・割り当ての切り替え・設定画面を前へ出す・停止。自分が起動したものだけを止める。"""
 

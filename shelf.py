@@ -628,6 +628,7 @@ class Shelf(QMainWindow):
             self.pad_timer.timeout.connect(lambda: self.pad.poll(time.monotonic()))
             self.pad_timer.start(16)
         self.amx: padmap.AntiMicroX | None = None  # このアプリが起動した AntiMicroX（作品が終わったら止める）
+        self.launched: list[tuple] = []  # (プロセス, 作品) このアプリが起動したゲーム。いま動いている作品を知るため
         self.amx_timer = QTimer(self)
         self.amx_timer.timeout.connect(self.pad_map_watch)
         self.amx_timer.start(2000)
@@ -740,9 +741,13 @@ class Shelf(QMainWindow):
 
     def pad_action(self, name: str) -> None:
         """コントローラの操作。Shelf が手前にあるときだけ効く（ゲーム中や他の窓の上では無視）。
-        ただし config（SELECT+START の長押し）は、ゲーム中でも効いて、割り当ての設定画面を前へ出す。"""
+        ただし config（SELECT+START の長押し）は、ゲーム中でも効く。AntiMicroX が動いていれば設定画面を前へ出し、
+        動いていなければ、いま動いているゲームの割り当てで AntiMicroX を起動する。"""
         if name == "config":
-            self.pad_map_show()
+            if self.amx is not None and self.amx.running():
+                self.pad_map_show()
+            elif not padmap.antimicrox_running():
+                self.pad_map_now()  # 動いていないときの長押しは、いま動いているゲームの割り当てで起動する
             return
         if not self.isActiveWindow() or self.tabs.currentIndex() != 0 or QApplication.activeModalWidget():
             return
@@ -885,6 +890,7 @@ class Shelf(QMainWindow):
         proc = run_in_bottle(it["exe"], it["args"], locale=it.get("locale"), **env_kwargs(it))
         QTimer.singleShot(10000, lambda: self.check_launch_failure(proc))
         self.say(f'起動しました: {it["title"]}（窓が出るまで数十秒かかることがあります）')
+        self.launched = [(p, i) for p, i in self.launched if p.poll() is None] + [(proc, it)]
         self.pad_map_start(it)
         self.showMinimized()  # 起動した窓や小窓が Shelf の裏に隠れないように
 
@@ -903,6 +909,35 @@ class Shelf(QMainWindow):
                 return
             self.pad_map_run(cmd, prof)
         except Exception as e:  # noqa: BLE001  割り当ての失敗でゲームの起動は止めない
+            self.say(f"コントローラの割り当てを始められませんでした: {e}")
+
+    def running_launched(self) -> list[dict]:
+        """いま動いている作品（新しい起動が後ろ）。"""
+        self.launched = [(p, i) for p, i in self.launched if p.poll() is None]
+        return [i for _, i in self.launched]
+
+    def pad_map_now(self, it: dict | None = None) -> None:
+        """いますぐ、動いているゲームの割り当てで AntiMicroX を使う（本人の操作なので、コントローラの有無は見ない）。
+        it が無いときは、いま動いている作品のうち、割り当てのある一番新しいもの。"""
+        try:
+            if it is None:
+                for cand in reversed(self.running_launched()):
+                    if padmap.profile_for(cand, APP_DIR, HOME) is not None:
+                        it = cand
+                        break
+                if it is None:
+                    self.say("いま動いている作品に、割り当てを使うものがありません")
+                    return
+            prof = padmap.profile_for(it, APP_DIR, HOME)
+            if prof is None:
+                self.say("この作品は割り当てを使わない設定です。起動設定で、ひな形か専用を選んでください")
+                return
+            cmd = padmap.find_antimicrox(CFG, HOME, DATA)
+            if cmd is None:
+                self.say("AntiMicroX が見つかりません。「ボトル → 追加機能…」から入れてください")
+                return
+            self.pad_map_run(cmd, prof)
+        except Exception as e:  # noqa: BLE001
             self.say(f"コントローラの割り当てを始められませんでした: {e}")
 
     def pad_map_run(self, cmd: list, prof: Path) -> None:
@@ -1429,6 +1464,9 @@ class Shelf(QMainWindow):
             return
         m = QMenu(self)
         m.addAction("起動", self.launch_selected)
+        playing = any(i["key"] == it["key"] for i in self.running_launched())
+        use_pad = m.addAction("割り当てを今すぐ使う（コントローラのボタン→キー）", lambda: self.pad_map_now(it))
+        use_pad.setEnabled(playing and padmap.effective_mode(it.get("pad"), it["dir"]) != "none")  # 動いているときだけ
         m.addAction("フォルダを開く（Dolphin）", self.open_folder)
         m.addAction("DLsiteの作品ページを開く", lambda: self.open_work_page(it)).setEnabled(bool(it["rj"]))
         m.addAction("更新（DLsiteで新しい版をダウンロード）…", lambda: self.update_work_ui(it)).setEnabled(bool(it["rj"]))
