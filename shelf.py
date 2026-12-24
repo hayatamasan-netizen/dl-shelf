@@ -35,7 +35,9 @@ from PyQt6.QtWidgets import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gamepad  # noqa: E402  コントローラ（SDL2）の入力。無い環境では何もしない
+import addons  # noqa: E402  追加機能（AntiMicroX など）の取得・更新・削除
 import padmap  # noqa: E402  作品ごとの「ボタン→キー」割り当て（AntiMicroX）
+import vulkan  # noqa: E402  Vulkan が使えるかの確認
 import winicon  # noqa: E402  X11 の窓にアイコンを持たせる（_NET_WM_ICON）
 import shelf_core as core  # noqa: E402  パッチ・更新確認・セーブ・ボトルの後片づけ（画面を持たない部分）
 import umu_runtime as umu  # noqa: E402  umu + Proton の取得・起動（画面を持たない部分）
@@ -673,6 +675,7 @@ class Shelf(QMainWindow):
         tmenu.addAction("日本語フォントを設定（ダイアログの四角文字対策）", self.fonts_ui)
         tmenu.addAction("作品の置き場を変える…（今ある作品を移せます）", self.change_library_ui)
         tmenu.addAction("初期設定をやり直す…（作品の置き場・必要なものの確認）", self.redo_setup_ui)
+        tmenu.addAction("追加機能…（AntiMicroX など。入れる・更新・消す）", self.addons_ui)
         tmenu.addAction("診断情報をコピー…（困ったときに AI などへ貼る用）", self.diagnostics_ui)
         if BACKEND == "bottles":
             tmenu.addAction("既定のWineの版を選ぶ…", self.default_runner_ui)
@@ -804,7 +807,25 @@ class Shelf(QMainWindow):
                 return
         if not self.cleanup_ui(ask_launch=True):
             return
+        if not self.vulkan_ok():
+            return
         self.with_runner(it.get("runner"), lambda: self.start_game(it), "起動しませんでした")
+
+    def vulkan_ok(self) -> bool:
+        """起動の前に Vulkan を確かめる（umu/Proton だけ）。使えないときは分かるように伝えて、続けるか聞く。"""
+        if BACKEND != "umu":
+            return True
+        if getattr(self, "_vk", None) is None:
+            self._vk = vulkan.check()
+        state, msg = self._vk
+        if state == "ok":
+            return True
+        self.say(f"Vulkan が使えません: {msg}")
+        r = QMessageBox.warning(self, "Vulkan が使えません",
+                                f"{msg}\n\nゲーム（Proton）は Vulkan で画面を描くので、このままだと画面が出ないか、すぐ終わることがあります。\n"
+                                "お使いの Linux の手順で、GPU のドライバ（Vulkan 対応）を入れてください。\n\nそれでも起動しますか？",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        return r == QMessageBox.StandardButton.Yes
 
     def with_runner(self, want: str | None, go, what: str) -> None:
         """画面側から呼ぶ。作品の指定（無ければ既定）へボトルのランナーを揃えてから go() を動かす。
@@ -868,22 +889,139 @@ class Shelf(QMainWindow):
         self.showMinimized()  # 起動した窓や小窓が Shelf の裏に隠れないように
 
     def pad_map_start(self, it: dict) -> None:
-        """作品の「ボタン→キー」割り当てがあれば、AntiMicroX をその割り当てで立ち上げる。"""
+        """作品の「ボタン→キー」割り当てがあれば、AntiMicroX をその割り当てで立ち上げる。無ければ（コントローラがあるとき）入れるか聞く。"""
         try:
             prof = padmap.profile_for(it, APP_DIR, HOME)
             if prof is None:
                 return
-            cmd = padmap.find_antimicrox(CFG, HOME)
+            cmd = padmap.find_antimicrox(CFG, HOME, DATA)
             if cmd is None:
-                self.say("この作品にはコントローラの割り当てがありますが、AntiMicroX が見つかりません（~/Applications に置くか、設定 antimicrox で指定）")
+                self.pad_map_offer(it, prof)
                 return
-            if self.amx is None:
-                self.amx = padmap.AntiMicroX(cmd)
-                atexit.register(self.amx.stop)  # Shelf を閉じたときに、自分が起動した分を残さない
-            threading.Thread(target=self.amx.start, args=(prof,), daemon=True).start()
-            self.say(f'コントローラの割り当てを使います（{prof.stem}）。SELECT+START の長押しで設定画面が出ます')
+            self.pad_map_run(cmd, prof)
         except Exception as e:  # noqa: BLE001  割り当ての失敗でゲームの起動は止めない
             self.say(f"コントローラの割り当てを始められませんでした: {e}")
+
+    def pad_map_run(self, cmd: list, prof: Path) -> None:
+        if self.amx is None or (self.amx.proc is None and self.amx.cmd != cmd):
+            self.amx = padmap.AntiMicroX(cmd)
+            atexit.register(self.amx.stop)  # Shelf を閉じたときに、自分が起動した分を残さない
+        threading.Thread(target=self.amx.start, args=(prof,), daemon=True).start()
+        self.say(f'コントローラの割り当てを使います（{prof.stem}）。SELECT+START の長押しで設定画面が出ます')
+
+    def pad_map_offer(self, it: dict, prof: Path) -> None:
+        """AntiMicroX が無いとき。コントローラがつながっているときだけ、入れるか聞く（追加機能ページからもいつでも入れられる）。"""
+        if not (self.pad.ok and self.pad.pads) or CFG.get("pad_prompt") is False:
+            return
+        a = addons.ADDONS["antimicrox"]
+        box = QMessageBox(self)
+        box.setWindowTitle("コントローラの割り当て")
+        box.setText(f"『{it['title']}』は、ボタンをキーに割り当てるとコントローラで遊べます。\n\n"
+                    f"そのために {a['name']} {a['version']}（約{core.human(a['size'])}、{a['license']}）が要ります。入れますか？\n"
+                    "GitHub から落として SHA-256 を確かめます。あとから「ボトル → 追加機能…」で消せます。")
+        b_yes = box.addButton("入れて使う", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("今回は使わない", QMessageBox.ButtonRole.ActionRole)
+        b_no = box.addButton("もう聞かない", QMessageBox.ButtonRole.ActionRole)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)  # 起動したゲームの窓のうしろに隠れないように
+        box.exec()
+        c = box.clickedButton()
+        if c is b_no:
+            CFG["pad_prompt"] = False
+            core.save_config_key(HOME, "pad_prompt", False)
+            self.say("割り当ては使いません。使いたくなったら「ボトル → 追加機能…」から入れてください")
+        elif c is b_yes:
+            def done(path):
+                if path and running_games():  # 入れている間にゲームが終わっていたら、立ち上げない
+                    self.pad_map_run([str(path)], prof)
+            self.addon_install("antimicrox", done)
+        else:
+            self.say("今回は割り当てを使いません（「ボトル → 追加機能…」からいつでも入れられます）")
+
+    def addon_install(self, key: str, done=None) -> None:
+        """追加機能を入れる・更新する（別スレッド）。終わったら done(実行ファイルの path か None) を画面側で呼ぶ。"""
+        a = addons.ADDONS[key]
+        self.say(f"{a['name']} {a['version']} を落としています…")
+
+        def work():
+            path = None
+            try:
+                last = [0]
+
+                def prog(d, t):
+                    if d - last[0] >= 10 << 20:
+                        last[0] = d
+                        self.bus.log.emit(f"  {a['name']}: {d >> 20}/{t >> 20} MB")
+                path = addons.install(DATA, key, prog)
+                self.bus.log.emit(f"{a['name']} {a['version']} を入れました")
+            except Exception as e:  # noqa: BLE001
+                self.bus.log.emit(f"{a['name']} を入れられませんでした: {e}")
+            if done:
+                self.bus.call.emit(lambda: done(path))
+        threading.Thread(target=work, daemon=True).start()
+
+    def addons_ui(self) -> None:
+        """追加機能のページ。各行: 名前・できること・入っているか（版）・入れる／更新／消す。"""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("追加機能")
+        dlg.resize(860, 200)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("なくても Shelf は動きます。版は固定して SHA-256 を確かめるので、勝手に最新にはなりません。"))
+        rows = QVBoxLayout()
+        lay.addLayout(rows)
+        busy = {"on": False}
+
+        def clear(l):
+            while l.count():
+                w = l.takeAt(0)
+                if w.widget():
+                    w.widget().deleteLater()
+                elif w.layout():
+                    clear(w.layout())
+
+        def draw():
+            clear(rows)
+            for key, a in addons.ADDONS.items():
+                st = addons.status(DATA, key, HOME)
+                row = QHBoxLayout()
+                info = QLabel(f"<b>{a['name']}</b>（{a['license']}）<br>{a['does']}")
+                info.setWordWrap(True)
+                row.addWidget(info, 1)
+                label = {"none": "入っていません", "ok": f"入っています（{st['version']}）",
+                         "update": f"入っています（{st['version']}。この Shelf が推す版は {a['version']}）",
+                         "external": f"自分で入れたものを使っています（{st['path']}）"}[st["state"]]
+                row.addWidget(QLabel(label))
+                if st["state"] in ("none", "update"):
+                    b = QPushButton("入れる" if st["state"] == "none" else "更新")
+                    b.setEnabled(not busy["on"])
+                    b.clicked.connect(lambda _=False, k=key: go_install(k))
+                    row.addWidget(b)
+                if st["state"] in ("ok", "update"):
+                    b = QPushButton("消す")
+                    b.setEnabled(not busy["on"])
+                    b.clicked.connect(lambda _=False, k=key: go_remove(k))
+                    row.addWidget(b)
+                rows.addLayout(row)
+
+        def go_install(k):
+            busy["on"] = True
+            draw()
+            self.addon_install(k, lambda p: (busy.update(on=False), draw()))
+
+        def go_remove(k):
+            if self.amx is not None and self.amx.proc is not None:
+                self.say("ゲームの割り当てが動いているあいだは消せません")
+                return
+            if QMessageBox.question(dlg, "追加機能", f"{addons.ADDONS[k]['name']} を消しますか？（作品ごとの割り当てのファイルは残ります）") \
+                    == QMessageBox.StandardButton.Yes:
+                addons.remove(DATA, k)
+                self.say(f"{addons.ADDONS[k]['name']} を消しました")
+                draw()
+        draw()
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        bb.accepted.connect(dlg.accept)
+        lay.addWidget(bb)
+        dlg.exec()
 
     def pad_map_watch(self) -> None:
         """ゲームが全部終わったら、自分が起動した AntiMicroX を止める。"""
@@ -1387,7 +1525,7 @@ class Shelf(QMainWindow):
             self.say("この作品は割り当てを使わない設定です。ひな形か専用を選んでください")
             return
         prof = padmap.profile_for({**it, "pad": m}, APP_DIR, HOME)
-        cmd = padmap.find_antimicrox(CFG, HOME)
+        cmd = padmap.find_antimicrox(CFG, HOME, DATA)
         if prof is None or cmd is None:
             self.say("AntiMicroX が見つかりません（~/Applications に置くか、設定 antimicrox で指定）")
             return

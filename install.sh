@@ -53,12 +53,22 @@ mv -f "$TMP/$NAME" "$DEST"
 # アイコン（AppImage の中から取り出す。FUSE は要らない）
 ( cd "$TMP" && "$DEST" --appimage-extract dl-shelf.png >/dev/null 2>&1 && cp -f squashfs-root/dl-shelf.png "$ICONS/dl-shelf.png" ) || say "（アイコンは取り出せませんでしたが、動きます）"
 
+# FUSE（AppImage を 1 つのファイルのまま開く仕組み）。無い環境では、毎回いったん展開して動かす指定にする（起動は少し遅くなります）
+EXEC="\"$DEST\""
+LDC="$(command -v ldconfig 2>/dev/null || echo /sbin/ldconfig)"
+if [ ! -e /dev/fuse ] || ! { "$LDC" -p 2>/dev/null | grep -q 'libfuse\.so\.2'; }; then
+  EXEC="env APPIMAGE_EXTRACT_AND_RUN=1 \"$DEST\""
+  say "FUSE（libfuse2）が見つかりません。メニューからの起動は、毎回展開する方式にしました（少し遅くなります）。"
+  say "FUSE not found: the menu entry runs the AppImage in extract-and-run mode (a bit slower). To start it by hand: $DEST --appimage-extract-and-run"
+  say "速くするには libfuse2 を入れてください（Ubuntu 22.04 以降は libfuse2t64 / Fedora は fuse-libs）。"
+fi
+
 cat > "$APPS/dl-shelf.desktop" <<DESK
 [Desktop Entry]
 Type=Application
 Name=DL Shelf
 Comment=DLsite向けの非公式ツール / Unofficial tool for DLsite
-Exec="$DEST"
+Exec=$EXEC
 Icon=$ICONS/dl-shelf.png
 Terminal=false
 Categories=Game;

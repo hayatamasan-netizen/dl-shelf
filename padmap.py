@@ -13,6 +13,8 @@ import subprocess
 import threading
 from pathlib import Path
 
+import x11util
+
 MODES = (("auto", "自動（ツクール系ならひな形）"), ("none", "使わない"), ("rpgmaker", "ツクール系のひな形"), ("own", "この作品専用"))
 TEMPLATES = {"rpgmaker": "rpgmaker.amgp"}
 
@@ -21,11 +23,16 @@ def pad_dir(home: Path) -> Path:
     return Path(home) / ".config" / "dl-shelf" / "pad"
 
 
-def find_antimicrox(cfg: dict, home: Path) -> list[str] | None:
-    """AntiMicroX の起動コマンド。設定 antimicrox > ~/Applications の AppImage > PATH の antimicrox。"""
+def find_antimicrox(cfg: dict, home: Path, data: Path | None = None) -> list[str] | None:
+    """AntiMicroX の起動コマンド。設定 antimicrox > Shelf が入れたもの（追加機能）> ~/Applications の AppImage > PATH の antimicrox。"""
     p = cfg.get("antimicrox")
     if p and Path(p).expanduser().is_file():
         return [str(Path(p).expanduser())]
+    if data is not None:
+        import addons
+        mine = addons.installed_path(data, "antimicrox")
+        if mine:
+            return [str(mine)]
     apps = sorted(glob.glob(str(Path(home) / "Applications" / "AntiMicroX*.AppImage")))
     if apps:
         return [apps[-1]]
@@ -147,7 +154,7 @@ class AntiMicroX:
         if self.running():
             self._run("--profile", str(profile))
             return True
-        if shutil.which("xdotool"):
+        if x11util.available():
             # 窓を隠して起動する指定（--hidden）や最小化（トレイへ入る）は、戻したときに窓の中が描かれない環境があった。
             # 普通に起動して、窓が出たら一番うしろへ下げておく（呼び出すときは手前へ出す）。
             self.proc = self._run("--profile", str(profile), wait=False)
@@ -189,11 +196,8 @@ class AntiMicroX:
 _raised = threading.Event()  # 設定画面を呼び出したあとは、勝手に下げない
 
 
-def _find_windows(xd: str) -> list[str]:
-    try:
-        return subprocess.run([xd, "search", "--name", "^AntiMicroX$"], capture_output=True, text=True, timeout=5).stdout.split()
-    except (OSError, subprocess.TimeoutExpired):
-        return []
+def _find_windows() -> list[int]:
+    return x11util.find_windows("AntiMicroX")
 
 
 def _lower_when_ready(timeout: float = 20.0) -> None:
@@ -201,18 +205,17 @@ def _lower_when_ready(timeout: float = 20.0) -> None:
     import time
 
     def work() -> None:
-        xd = shutil.which("xdotool")
         end = time.time() + timeout
-        while xd and time.time() < end:
-            ids = _find_windows(xd)
-            if ids:
+        while time.time() < end:
+            if _find_windows():
                 # ゲームの窓が出る時期は作品ごとにまちまちなので、しばらくのあいだ下げ続ける（呼び出されたら、やめる）。
-                # 下げると、フォーカスも下の窓（ゲーム）へ移る
                 for _ in range(45):
                     if _raised.is_set():
                         return
-                    for w in _find_windows(xd):
-                        subprocess.run([xd, "windowlower", w], capture_output=True, timeout=5)
+                    ws = _find_windows()
+                    for w in ws:
+                        x11util.lower(w)
+                    x11util.hand_focus_away(ws)
                     time.sleep(2.0)
                 return
             time.sleep(0.4)
@@ -221,17 +224,10 @@ def _lower_when_ready(timeout: float = 20.0) -> None:
 
 
 def _raise_window() -> bool:
-    """窓を手前に出す（xdotool があるときだけ。全画面のゲームの上へ出すため）。出せたら True。"""
-    xd = shutil.which("xdotool")
-    if not xd:
-        return False
-    ids = _find_windows(xd)
+    """窓を手前に出す（全画面のゲームの上へ出すため）。出せたら True。"""
+    ids = _find_windows()
     _raised.set()
-    try:
-        for w in ids:
-            subprocess.run([xd, "windowmap", w], capture_output=True, timeout=5)
-            subprocess.run([xd, "windowactivate", w], capture_output=True, timeout=5)
-            subprocess.run([xd, "windowraise", w], capture_output=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return bool(ids)
+    ok = False
+    for w in ids:
+        ok = x11util.raise_and_activate(w) or ok
+    return ok

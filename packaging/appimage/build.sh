@@ -58,7 +58,7 @@ install -m 644 "$WORK/dl/NotoSansJP-VF.ttf" "$APPDIR/usr/share/dl-shelf/fonts/No
 install -m 644 "$WORK/dl/NotoSansJP-OFL.txt" "$APPDIR/usr/share/dl-shelf/fonts/OFL.txt"
 
 echo "== アプリ本体"
-install -m 644 "$ROOT/shelf.py" "$ROOT/shelf_core.py" "$ROOT/umu_runtime.py" "$ROOT/gamepad.py" "$ROOT/padmap.py" "$ROOT/winicon.py" "$APPDIR/usr/share/dl-shelf/"
+install -m 644 "$ROOT/shelf.py" "$ROOT/shelf_core.py" "$ROOT/umu_runtime.py" "$ROOT/gamepad.py" "$ROOT/padmap.py" "$ROOT/winicon.py" "$ROOT/x11util.py" "$ROOT/addons.py" "$ROOT/vulkan.py" "$APPDIR/usr/share/dl-shelf/"
 mkdir -p "$APPDIR/usr/share/dl-shelf/padprofiles"
 install -m 644 "$ROOT"/padprofiles/*.amgp "$APPDIR/usr/share/dl-shelf/padprofiles/"   # コントローラの割り当てのひな形
 echo "$VERSION" > "$APPDIR/usr/share/dl-shelf/VERSION"
